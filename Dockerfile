@@ -11,6 +11,7 @@ ENV HOME=/home/user \
     GEMINI_MODEL=gemini-3.5-flash-lite \
     GEMINI_EMBEDDING_MODEL=gemini-embedding-001 \
     RETRIEVER_MAX_DISTANCE=0.34 \
+    CORS_ORIGINS="https://rbac-rag-system.vercel.app,http://localhost:5173,http://127.0.0.1:5173" \
     DEMO_MODE=true
 
 WORKDIR $HOME/app
