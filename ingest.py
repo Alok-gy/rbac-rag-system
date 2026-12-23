@@ -539,6 +539,119 @@ def ingest_directory(
     return counts
 
 
+def _validate_safe_filename(filename: str, data_dir: Path = DATA_DIR) -> tuple[str, Path]:
+    """Validate basename to strictly prevent path traversal outside data_dir."""
+    raw = (filename or "").strip()
+    if not raw or raw != Path(raw).name or "/" in raw or "\\" in raw or ".." in raw:
+        raise ValueError("Invalid filename.")
+    resolved = (data_dir / raw).resolve()
+    if data_dir.resolve() not in resolved.parents:
+        raise ValueError("Filename escapes data directory.")
+    return raw, resolved
+
+
+def remove_rbac_manifest_entry(filename: str, data_dir: Path = DATA_DIR) -> None:
+    manifest = load_rbac_manifest(data_dir)
+    if filename in manifest:
+        manifest.pop(filename, None)
+        manifest_path = data_dir / MANIFEST_FILENAME
+        manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def delete_document(
+    filename: str,
+    data_dir: Path = DATA_DIR,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+) -> dict:
+    """Delete a document from disk, ChromaDB index, and RBAC manifest."""
+    safe_name, target_path = _validate_safe_filename(filename, data_dir)
+    file_deleted = False
+    if target_path.exists() and target_path.is_file():
+        target_path.unlink()
+        file_deleted = True
+
+    chunks_deleted = 0
+    if chroma_dir.exists():
+        col = get_chroma_collection(chroma_dir, collection_name, reset=False)
+        existing = col.get(where={"filename": safe_name}, include=[])
+        ids = existing.get("ids") or []
+        if ids:
+            col.delete(ids=ids)
+            chunks_deleted = len(ids)
+
+    remove_rbac_manifest_entry(safe_name, data_dir=data_dir)
+    return {"filename": safe_name, "file_deleted": file_deleted, "chunks_deleted": chunks_deleted}
+
+
+def update_document_role(
+    filename: str,
+    new_role: str,
+    data_dir: Path = DATA_DIR,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+) -> dict:
+    """Re-tag a document's RBAC clearance in manifest and ChromaDB metadata in-place."""
+    safe_name, target_path = _validate_safe_filename(filename, data_dir)
+    if not target_path.exists():
+        raise FileNotFoundError(f"Document '{safe_name}' not found.")
+
+    role_key = new_role.strip().lower()
+    new_flags = get_role_flags(role_key)
+    save_rbac_manifest_entry(safe_name, role_key, data_dir=data_dir)
+
+    chunks_updated = 0
+    if chroma_dir.exists():
+        col = get_chroma_collection(chroma_dir, collection_name, reset=False)
+        existing = col.get(where={"filename": safe_name}, include=["metadatas"])
+        ids = existing.get("ids") or []
+        metas = existing.get("metadatas") or []
+        if ids:
+            updated_metas = [{**dict(m), **new_flags} for m in metas]
+            col.update(ids=ids, metadatas=updated_metas)
+            chunks_updated = len(ids)
+
+    return {
+        "filename": safe_name,
+        "access_role": role_key,
+        "access_level": new_flags["access_level"],
+        "chunks_updated": chunks_updated,
+    }
+
+
+def reindex_document(
+    filename: str,
+    data_dir: Path = DATA_DIR,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+    embed_fn: EmbedFn | None = None,
+) -> dict:
+    """Delete stale chunks for one document and re-index it with its authoritative role."""
+    safe_name, target_path = _validate_safe_filename(filename, data_dir)
+    if not target_path.exists():
+        raise FileNotFoundError(f"Document '{safe_name}' not found.")
+
+    role_key = infer_access_role(target_path)
+    col = get_chroma_collection(chroma_dir, collection_name, reset=False)
+    existing = col.get(where={"filename": safe_name}, include=[])
+    old_ids = existing.get("ids") or []
+    if old_ids:
+        col.delete(ids=old_ids)
+
+    n_chunks = ingest_file(
+        file_path=target_path,
+        access_role=role_key,
+        collection=col,
+        embed_fn=embed_fn,
+    )
+    return {
+        "filename": safe_name,
+        "access_role": role_key,
+        "removed_chunks": len(old_ids),
+        "chunk_count": n_chunks,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Ingest enterprise documents into ChromaDB with RBAC metadata.")
     parser.add_argument("--data-dir", type=Path, default=DATA_DIR, help="Directory containing source documents.")

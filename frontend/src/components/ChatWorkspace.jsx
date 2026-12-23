@@ -240,6 +240,22 @@ function AssistantMessage({ msg, onSelectMessage, onCitationClick, isSelected })
                         [{ch.source_id}] {ch.filename} · {ch.section}
                       </span>
                       <div className="flex items-center gap-2 font-mono text-[10px]">
+                        {ch.match_type && (
+                          <span
+                            className={`rounded border px-1 py-0 text-[9px] font-semibold uppercase ${
+                              ch.match_type === 'hybrid'
+                                ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300'
+                                : ch.match_type === 'bm25'
+                                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                                  : 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                            }`}
+                          >
+                            {ch.match_type}
+                          </span>
+                        )}
+                        {ch.bm25_score > 0 && (
+                          <span className="text-amber-300/90">bm25 {ch.bm25_score.toFixed(1)}</span>
+                        )}
                         <span className="text-zinc-400">dist {ch.distance?.toFixed(3)}</span>
                         <span className="text-emerald-400">
                           sim {(ch.similarity * 100).toFixed(1)}%
@@ -279,6 +295,8 @@ export default function ChatWorkspace({
   onToggleLlmGuardrail,
   redactEmails,
   onToggleRedactEmails,
+  searchMode = 'hybrid',
+  onChangeSearchMode,
 }) {
   const [input, setInput] = useState('')
   const bottomRef = useRef(null)
@@ -387,6 +405,17 @@ export default function ChatWorkspace({
                 />
                 Redact Emails
               </label>
+              {onChangeSearchMode && (
+                <select
+                  aria-label="Retrieval mode"
+                  value={searchMode}
+                  onChange={(e) => onChangeSearchMode(e.target.value)}
+                  className="rounded border border-zinc-800 bg-[#18181B] px-1.5 py-0.5 font-mono text-[10px] text-indigo-300 outline-none"
+                >
+                  <option value="hybrid">Hybrid (Vector + BM25)</option>
+                  <option value="vector">Vector Only</option>
+                </select>
+              )}
             </div>
 
             {messages.length > 0 && (

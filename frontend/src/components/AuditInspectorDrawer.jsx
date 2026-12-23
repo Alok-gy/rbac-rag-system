@@ -187,11 +187,18 @@ export default function AuditInspectorDrawer({
                             {(ch.similarity * 100).toFixed(1)}%
                           </span>
                         </div>
-                        <div className="mt-1 flex items-center justify-between text-[10px] text-zinc-500">
+                        <div className="mt-1 flex items-center justify-between gap-1 text-[10px] text-zinc-500">
                           <span className="truncate">{ch.section}</span>
-                          <span className={`rounded border px-1 ${rStyle.pill}`}>
-                            {ch.access_level}
-                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {ch.match_type && (
+                              <span className="rounded border border-zinc-700 bg-zinc-900 px-1 font-mono text-[9px] uppercase text-indigo-300">
+                                {ch.match_type}
+                              </span>
+                            )}
+                            <span className={`rounded border px-1 ${rStyle.pill}`}>
+                              {ch.access_level}
+                            </span>
+                          </div>
                         </div>
                       </div>
                     )

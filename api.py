@@ -28,6 +28,8 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from audit import AUDIT_DB_PATH, AuditStore
+from auth import AUTH_DB_PATH, AuthStore, SESSION_COOKIE_NAME
 from citations import format_context_block, verify_citations
 from guardrails import check_input, redact_output
 from ingest import (
@@ -38,9 +40,13 @@ from ingest import (
     MAX_UPLOAD_BYTES,
     ROLE_FLAGS,
     SUPPORTED_EXTENSIONS,
+    delete_document,
     infer_access_role,
+    ingest_directory,
     ingest_file,
+    reindex_document,
     save_uploaded_file_safely,
+    update_document_role,
     validate_upload_bytes,
 )
 from rag import DEFAULT_LLM_MODEL, SYSTEM_INSTRUCTION, _build_user_prompt, gemini_generate
@@ -52,7 +58,9 @@ logger = logging.getLogger(__name__)
 DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
 RATE_LIMIT_CHAT_PER_MIN = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "20"))
 RATE_LIMIT_UPLOAD_PER_MIN = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", "5"))
+RATE_LIMIT_AUTH_PER_MIN = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", "10"))
 _RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+AUTH_STORE = AuthStore(db_path=AUTH_DB_PATH)
 
 ROLE_PROFILES: dict[str, dict] = {
     "employee": {
@@ -101,8 +109,8 @@ ROLE_PROFILES: dict[str, dict] = {
     },
 }
 
-# In-memory audit log (never stores raw secrets or unauthorized chunk content).
-AUDIT_LOG: deque[dict] = deque(maxlen=100)
+# Persistent SQLite audit store (never stores raw secrets or unauthorized chunk content).
+AUDIT_STORE = AuditStore(db_path=AUDIT_DB_PATH)
 
 
 def _api_key_configured() -> bool:
@@ -114,22 +122,54 @@ def _demo_mode_enabled() -> bool:
     return os.getenv("DEMO_MODE", "true").strip().lower() == "true"
 
 
-def _resolve_request_role(requested_role: str | None) -> tuple[str | None, JSONResponse | None]:
-    """Enforce DEMO_MODE gate and strict role allowlist."""
-    role = (requested_role or "employee").strip().lower()
-    if role not in VALID_ROLES:
-        return None, JSONResponse({"error": f"Invalid role '{role}'."}, status_code=400)
-    if not _demo_mode_enabled() and role != "employee":
+def _extract_token(request: Request) -> str | None:
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        tok = auth_header[7:].strip()
+        if tok:
+            return tok
+    cookie_tok = request.cookies.get(SESSION_COOKIE_NAME)
+    return cookie_tok.strip() if cookie_tok else None
+
+
+def _require_user(request: Request) -> tuple[dict | None, JSONResponse | None]:
+    """Verify server-side session token; fails closed with HTTP 401."""
+    user = AUTH_STORE.get_user_by_token(_extract_token(request))
+    if user is None:
         return None, JSONResponse(
-            {
-                "error": (
-                    "Client-supplied elevated roles are disabled when DEMO_MODE=false. "
-                    "Configure server-side authentication before enabling multi-role access."
-                )
-            },
-            status_code=403,
+            {"error": "Authentication required. Please sign in."},
+            status_code=401,
         )
-    return role, None
+    return user, None
+
+
+def _enrich_user(user: dict) -> dict:
+    role_key = user["role"]
+    profile = ROLE_PROFILES.get(role_key, ROLE_PROFILES["employee"])
+    return {
+        **user,
+        "role_label": profile["label"],
+        "clearance": profile["clearance"],
+        "allowed_levels": profile["allowed_levels"],
+    }
+
+
+def _set_session_cookie(response: JSONResponse, token: str) -> None:
+    is_https = os.getenv("COOKIE_SECURE", "false").strip().lower() == "true"
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=24 * 3600,
+        path="/",
+    )
+
+
+def _ensure_demo_users_seeded() -> None:
+    if _demo_mode_enabled():
+        AUTH_STORE.seed_demo_users()
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -154,6 +194,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             limit = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", str(RATE_LIMIT_CHAT_PER_MIN)))
         elif path == "/api/documents/upload" and request.method == "POST":
             limit = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", str(RATE_LIMIT_UPLOAD_PER_MIN)))
+        elif path in {"/api/auth/login", "/api/auth/register"} and request.method == "POST":
+            limit = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", str(RATE_LIMIT_AUTH_PER_MIN)))
 
         if limit > 0:
             client_ip = request.client.host if request.client else "unknown"
@@ -217,12 +259,27 @@ def _serialize_chunk(c) -> dict:
         "access_level": c.access_level,
         "distance": c.distance,
         "similarity": c.similarity,
+        "bm25_score": getattr(c, "bm25_score", 0.0),
+        "rrf_score": getattr(c, "rrf_score", 0.0),
+        "match_type": getattr(c, "match_type", "vector"),
         "text": c.text,
     }
 
 
 def _record_audit_entry(entry: dict) -> None:
-    AUDIT_LOG.appendleft(entry)
+    AUDIT_STORE.log_event(
+        timestamp=entry.get("timestamp"),
+        user_email=str(entry.get("user_email") or ""),
+        role=str(entry.get("role") or "employee"),
+        event_type=str(entry.get("event_type") or "query"),
+        status=str(entry.get("status") or ""),
+        query=str(entry.get("query") or ""),
+        latency_ms=float(entry.get("latency_ms") or 0.0),
+        retrieved_count=int(entry.get("retrieved_count") or 0),
+        filtered_out_count=int(entry.get("filtered_out_count") or 0),
+        redaction_count=int(entry.get("redaction_count") or 0),
+        triggered_rule=entry.get("triggered_rule"),
+    )
 
 
 async def health(request: Request) -> JSONResponse:
@@ -245,7 +302,110 @@ async def health(request: Request) -> JSONResponse:
     )
 
 
+async def auth_demo_accounts(request: Request) -> JSONResponse:
+    if not _demo_mode_enabled():
+        return JSONResponse({"error": "Demo accounts are disabled."}, status_code=403)
+    _ensure_demo_users_seeded()
+    return JSONResponse(
+        {
+            "demo_mode": True,
+            "accounts": AUTH_STORE.list_demo_accounts(),
+        }
+    )
+
+
+async def auth_register(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    # Strictly ignore any client-supplied 'role' (prevents privilege escalation / mass assignment).
+    try:
+        user = AUTH_STORE.register_user(
+            email=str(body.get("email") or ""),
+            password=str(body.get("password") or ""),
+            full_name=str(body.get("full_name") or ""),
+            job_title=str(body.get("job_title") or "Employee"),
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    token, expires_at = AUTH_STORE.create_session(user["id"])
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "auth_register",
+        "status": "SUCCESS",
+        "query": "Self-registered new employee account",
+    })
+    resp = JSONResponse({"token": token, "expires_at": expires_at, "user": _enrich_user(user)}, status_code=201)
+    _set_session_cookie(resp, token)
+    return resp
+
+
+async def auth_login(request: Request) -> JSONResponse:
+    _ensure_demo_users_seeded()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    email = str(body.get("email") or "")
+    password = str(body.get("password") or "")
+    user = AUTH_STORE.authenticate(email, password)
+    if user is None:
+        _record_audit_entry({
+            "user_email": email[:120],
+            "role": "anonymous",
+            "event_type": "auth_failed",
+            "status": "DENIED",
+            "query": "Failed sign-in attempt",
+            "triggered_rule": "invalid_credentials",
+        })
+        return JSONResponse({"error": "Invalid email or password."}, status_code=401)
+
+    token, expires_at = AUTH_STORE.create_session(user["id"])
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "auth_login",
+        "status": "SUCCESS",
+        "query": "Signed in",
+    })
+    resp = JSONResponse({"token": token, "expires_at": expires_at, "user": _enrich_user(user)})
+    _set_session_cookie(resp, token)
+    return resp
+
+
+async def auth_logout(request: Request) -> JSONResponse:
+    tok = _extract_token(request)
+    user = AUTH_STORE.get_user_by_token(tok)
+    AUTH_STORE.revoke_session(tok)
+    if user is not None:
+        _record_audit_entry({
+            "user_email": user["email"],
+            "role": user["role"],
+            "event_type": "auth_logout",
+            "status": "SUCCESS",
+            "query": "Signed out",
+        })
+    resp = JSONResponse({"status": "signed_out"})
+    resp.delete_cookie(key=SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+async def auth_me(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    return JSONResponse({"user": _enrich_user(user), "demo_mode": _demo_mode_enabled()})
+
+
 async def get_roles(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
     total, _, by_level = _get_index_metadata_summary()
     roles_payload = []
     for role_key in VALID_ROLES:
@@ -256,13 +416,15 @@ async def get_roles(request: Request) -> JSONResponse:
         profile["permitted_chunks"] = permitted
         profile["total_chunks"] = total
         roles_payload.append(profile)
-    return JSONResponse({"roles": roles_payload})
+    return JSONResponse({"roles": roles_payload, "active_role": user["role"]})
 
 
 async def list_documents(request: Request) -> JSONResponse:
-    active_role, err_resp = _resolve_request_role(request.query_params.get("role"))
-    if err_resp is not None or active_role is None:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
         return err_resp
+    # ALWAYS use server-verified session role (ignores any ?role= query param).
+    active_role = user["role"]
 
     _, chunks_by_file, _ = _get_index_metadata_summary()
     docs = []
@@ -303,6 +465,10 @@ async def list_documents(request: Request) -> JSONResponse:
 
 
 async def upload_document(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+
     if not _api_key_configured():
         return JSONResponse(
             {
@@ -316,20 +482,23 @@ async def upload_document(request: Request) -> JSONResponse:
 
     form = await request.form()
     upload = form.get("file")
-    access_role = str(form.get("role") or "employee").strip().lower()
+    requested_role = str(form.get("role") or "employee").strip().lower()
 
     if upload is None or not hasattr(upload, "filename"):
         return JSONResponse({"error": "No file provided in multipart upload."}, status_code=400)
-    if access_role not in ROLE_FLAGS:
+    if requested_role not in ROLE_FLAGS:
         return JSONResponse(
-            {"error": f"Invalid access role '{access_role}'. Must be one of: {', '.join(ROLE_FLAGS)}"},
+            {"error": f"Invalid access role '{requested_role}'. Must be one of: {', '.join(ROLE_FLAGS)}"},
             status_code=400,
         )
-    if not _demo_mode_enabled() and access_role != "employee":
+    # Non-admins may only tag uploads as 'employee' or their own role (prevents cross-role injection).
+    user_role = user["role"]
+    if user_role != "admin" and requested_role not in {"employee", user_role}:
         return JSONResponse(
-            {"error": "Elevated upload role tagging requires authentication when DEMO_MODE=false."},
+            {"error": f"Role '{user_role.upper()}' cannot tag documents as '{requested_role.upper()}'."},
             status_code=403,
         )
+    access_role = requested_role
 
     # Read up to MAX_UPLOAD_BYTES + 1 to avoid unbounded memory exhaustion.
     content = await upload.read(MAX_UPLOAD_BYTES + 1)
@@ -357,6 +526,14 @@ async def upload_document(request: Request) -> JSONResponse:
         logger.exception("Ingestion failed for uploaded file %s", final_name)
         return JSONResponse({"error": "Document ingestion failed due to an internal error."}, status_code=500)
 
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "upload",
+        "status": "SUCCESS",
+        "query": f"Uploaded {final_name} (tag={access_role}, {n_chunks} chunks)",
+        "retrieved_count": n_chunks,
+    })
     return JSONResponse(
         {
             "filename": final_name,
@@ -370,15 +547,18 @@ async def upload_document(request: Request) -> JSONResponse:
 
 
 async def chat(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+
     try:
         body = await request.json()
     except Exception:
         return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
 
     query = str(body.get("query") or "").strip()
-    role, err_resp = _resolve_request_role(str(body.get("role") or "employee"))
-    if err_resp is not None or role is None:
-        return err_resp
+    # ALWAYS derive role from verified server session (ignores any client-supplied 'role').
+    role = user["role"]
 
     raw_top_k = body.get("top_k", DEFAULT_TOP_K)
     try:
@@ -388,6 +568,9 @@ async def chat(request: Request) -> JSONResponse:
 
     use_llm_guardrail = bool(body.get("use_llm_guardrail", True))
     redact_emails = bool(body.get("redact_emails", False))
+    search_mode = str(body.get("mode") or "hybrid").strip().lower()
+    if search_mode not in {"hybrid", "vector"}:
+        search_mode = "hybrid"
 
     t_start = time.perf_counter()
     timestamp = datetime.now(timezone.utc).isoformat()
@@ -453,9 +636,11 @@ async def chat(request: Request) -> JSONResponse:
         }
         _record_audit_entry({
             "timestamp": timestamp,
+            "user_email": user["email"],
             "role": role,
+            "event_type": "query",
             "status": payload["status"],
-            "query": query[:90],
+            "query": query,
             "latency_ms": total_ms,
             "retrieved_count": 0,
             "filtered_out_count": filtered_out_pool,
@@ -566,7 +751,7 @@ async def chat(request: Request) -> JSONResponse:
     # Stage 2: RBAC-filtered ChromaDB vector retrieval.
     t_r = time.perf_counter()
     try:
-        chunks = retriever.retrieve(query=query, role=role, top_k=top_k)
+        chunks = retriever.retrieve(query=query, role=role, top_k=top_k, mode=search_mode)
     except Exception:
         logger.exception("Vector retrieval failed for role=%s", role)
         return JSONResponse({"error": "Retrieval failed due to an internal error."}, status_code=500)
@@ -630,9 +815,11 @@ async def chat(request: Request) -> JSONResponse:
         }
         _record_audit_entry({
             "timestamp": timestamp,
+            "user_email": user["email"],
             "role": role,
+            "event_type": "query",
             "status": payload["status"],
-            "query": query[:90],
+            "query": query,
             "latency_ms": total_ms,
             "retrieved_count": 0,
             "filtered_out_count": filtered_out_pool,
@@ -707,9 +894,11 @@ async def chat(request: Request) -> JSONResponse:
     }
     _record_audit_entry({
         "timestamp": timestamp,
+        "user_email": user["email"],
         "role": role,
+        "event_type": "query",
         "status": payload["status"],
-        "query": query[:90],
+        "query": query,
         "latency_ms": total_ms,
         "retrieved_count": len(chunks),
         "filtered_out_count": filtered_out_pool,
@@ -720,23 +909,152 @@ async def chat(request: Request) -> JSONResponse:
 
 
 async def get_audit(request: Request) -> JSONResponse:
-    active_role, err_resp = _resolve_request_role(request.query_params.get("role"))
-    if err_resp is not None or active_role is None:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
         return err_resp
-    if active_role == "admin":
-        entries = list(AUDIT_LOG)
-    else:
-        entries = [entry for entry in AUDIT_LOG if entry.get("role") == active_role]
+    # ALWAYS scope by verified server session role (ignores ?role= query param).
+    active_role = user["role"]
+    event_type = request.query_params.get("event_type") or None
+    status = request.query_params.get("status") or None
+    try:
+        limit = int(request.query_params.get("limit", "100"))
+    except ValueError:
+        limit = 100
+    entries = AUDIT_STORE.get_events(
+        viewer_role=active_role,
+        limit=limit,
+        event_type=event_type,
+        status=status,
+    )
     return JSONResponse({"role": active_role, "entries": entries})
+
+
+async def get_audit_analytics(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    if user["role"] != "admin":
+        return JSONResponse(
+            {"error": "Admin clearance required to view global security analytics."},
+            status_code=403,
+        )
+    return JSONResponse(AUDIT_STORE.get_analytics())
+
+
+async def manage_document_role(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    if user["role"] != "admin":
+        return JSONResponse({"error": "Admin clearance required to modify document roles."}, status_code=403)
+    try:
+        body = await request.json()
+        filename = str(body.get("filename") or "")
+        new_role = str(body.get("role") or "")
+        result = update_document_role(filename, new_role, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception:
+        logger.exception("Failed updating document role")
+        return JSONResponse({"error": "Failed to update document role."}, status_code=500)
+
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "doc_role_change",
+        "status": "SUCCESS",
+        "query": f"Changed {result['filename']} -> {result['access_level']} ({result['chunks_updated']} chunks)",
+    })
+    return JSONResponse(result)
+
+
+async def manage_document_reindex(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    if user["role"] != "admin":
+        return JSONResponse({"error": "Admin clearance required to re-index documents."}, status_code=403)
+    if not _api_key_configured():
+        return JSONResponse({"error": "GEMINI_API_KEY must be configured to re-index."}, status_code=503)
+
+    try:
+        body = await request.json()
+        if body.get("all"):
+            counts = ingest_directory(data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME, reset=True)
+            total = sum(counts.values())
+            _record_audit_entry({
+                "user_email": user["email"],
+                "role": user["role"],
+                "event_type": "doc_reindex",
+                "status": "SUCCESS",
+                "query": f"Re-indexed all {len(counts)} documents ({total} chunks)",
+            })
+            return JSONResponse({"all": True, "files": counts, "total_chunks": total})
+
+        filename = str(body.get("filename") or "")
+        result = reindex_document(filename, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception:
+        logger.exception("Document re-index failed")
+        return JSONResponse({"error": "Re-indexing failed due to an internal error."}, status_code=500)
+
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "doc_reindex",
+        "status": "SUCCESS",
+        "query": f"Re-indexed {result['filename']} ({result['chunk_count']} chunks)",
+    })
+    return JSONResponse(result)
+
+
+async def manage_document_delete(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    if user["role"] != "admin":
+        return JSONResponse({"error": "Admin clearance required to delete documents."}, status_code=403)
+    try:
+        body = await request.json()
+        filename = str(body.get("filename") or "")
+        result = delete_document(filename, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception:
+        logger.exception("Document delete failed")
+        return JSONResponse({"error": "Document deletion failed due to an internal error."}, status_code=500)
+
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "doc_delete",
+        "status": "SUCCESS",
+        "query": f"Deleted {result['filename']} ({result['chunks_deleted']} chunks removed)",
+    })
+    return JSONResponse(result)
 
 
 routes = [
     Route("/api/health", health, methods=["GET"]),
+    Route("/api/auth/login", auth_login, methods=["POST"]),
+    Route("/api/auth/register", auth_register, methods=["POST"]),
+    Route("/api/auth/logout", auth_logout, methods=["POST"]),
+    Route("/api/auth/me", auth_me, methods=["GET"]),
+    Route("/api/auth/demo-accounts", auth_demo_accounts, methods=["GET"]),
     Route("/api/roles", get_roles, methods=["GET"]),
     Route("/api/documents", list_documents, methods=["GET"]),
     Route("/api/documents/upload", upload_document, methods=["POST"]),
+    Route("/api/documents/manage/role", manage_document_role, methods=["POST"]),
+    Route("/api/documents/manage/reindex", manage_document_reindex, methods=["POST"]),
+    Route("/api/documents/manage/delete", manage_document_delete, methods=["POST"]),
     Route("/api/chat", chat, methods=["POST"]),
     Route("/api/audit", get_audit, methods=["GET"]),
+    Route("/api/audit/analytics", get_audit_analytics, methods=["GET"]),
 ]
 
 def _maybe_auto_ingest() -> None:
@@ -769,6 +1087,7 @@ middleware = [
     Middleware(
         CORSMiddleware,
         allow_origins=_CORS_ORIGINS,
+        allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "Authorization"],
     ),
@@ -776,6 +1095,7 @@ middleware = [
 
 @asynccontextmanager
 async def _lifespan(app: Starlette):
+    _ensure_demo_users_seeded()
     _maybe_auto_ingest()
     yield
 

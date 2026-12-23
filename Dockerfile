@@ -22,7 +22,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 # Copy backend source and sample enterprise documents (never copy .env!)
-COPY --chown=user api.py ingest.py retriever.py guardrails.py citations.py rag.py eval.py eval_dataset.json ./
+COPY --chown=user auth.py audit.py api.py ingest.py retriever.py guardrails.py citations.py rag.py eval.py eval_dataset.json ./
 COPY --chown=user data ./data
 
 # Ensure writable directories exist for runtime ingestion/uploads

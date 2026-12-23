@@ -23,13 +23,20 @@ from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
 
+from audit import AUDIT_DB_PATH, AuditStore
+from auth import AUTH_DB_PATH, AuthStore
 from ingest import (
     CHROMA_DIR,
     COLLECTION_NAME,
     DATA_DIR,
+    SUPPORTED_EXTENSIONS,
+    delete_document,
+    infer_access_role,
     ingest_directory,
     ingest_file,
+    reindex_document,
     save_uploaded_file_safely,
+    update_document_role,
     validate_upload_bytes,
 )
 from rag import answer_question
@@ -49,12 +56,20 @@ try:
         "LANGSMITH_API_KEY",
         "LANGSMITH_PROJECT",
         "FAIL_CLOSED_GUARDRAIL",
+        "DEMO_MODE",
+        "DEMO_USER_PASSWORD",
     ):
         if _secret_key not in os.environ and _secret_key in st.secrets:
             os.environ[_secret_key] = str(st.secrets[_secret_key])
 except Exception:
     # No secrets.toml locally — safe to ignore.
     pass
+
+_DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+_AUTH_STORE = AuthStore(db_path=AUTH_DB_PATH)
+_AUDIT_STORE = AuditStore(db_path=AUDIT_DB_PATH)
+if _DEMO_MODE:
+    _AUTH_STORE.seed_demo_users()
 
 ROLE_OPTIONS = ["Employee", "HR", "Finance", "Admin"]
 ROLE_ACCESS_SUMMARY = {
@@ -223,13 +238,74 @@ def _serialize_chunks(chunks) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Authentication Gate (server-verified SQLite scrypt + revocable sessions)
+# ---------------------------------------------------------------------------
+_session_token = st.session_state.get("auth_token")
+_current_user = _AUTH_STORE.get_user_by_token(_session_token)
+
+if _current_user is None:
+    st.title("🔐 NovaTech Sentinel — Sign In")
+    st.caption("RBAC-Secured Enterprise RAG • Server-Verified Authentication")
+    tab_login, tab_reg = st.tabs(["Sign In", "Create Account"])
+
+    with tab_login:
+        with st.form("login_form"):
+            login_email = st.text_input("Work Email", placeholder="a.rivera@novatech.example")
+            login_pass = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Sign In Securely", use_container_width=True)
+        if submitted:
+            authed = _AUTH_STORE.authenticate(login_email, login_pass)
+            if authed is None:
+                st.error("Invalid email or password.")
+            else:
+                tok, _ = _AUTH_STORE.create_session(authed["id"])
+                st.session_state["auth_token"] = tok
+                st.session_state["messages"] = []
+                st.rerun()
+
+        if _DEMO_MODE:
+            st.info(
+                "**Demo Accounts** (default password: `NovaTech@2026` unless overridden via `DEMO_USER_PASSWORD`):\n"
+                "- **Employee:** `a.rivera@novatech.example`\n"
+                "- **HR:** `a.sharma@novatech.example`\n"
+                "- **Finance:** `r.patel@novatech.example`\n"
+                "- **Admin:** `m.chen@novatech.example`"
+            )
+
+    with tab_reg:
+        with st.form("register_form"):
+            reg_name = st.text_input("Full Name")
+            reg_title = st.text_input("Job Title", value="Employee")
+            reg_email = st.text_input("Work Email", key="reg_email")
+            reg_pass = st.text_input("Password (min 8 chars)", type="password", key="reg_pass")
+            reg_sub = st.form_submit_button("Create Employee Account", use_container_width=True)
+        if reg_sub:
+            try:
+                created = _AUTH_STORE.register_user(reg_email, reg_pass, reg_name, reg_title)
+                tok, _ = _AUTH_STORE.create_session(created["id"])
+                st.session_state["auth_token"] = tok
+                st.session_state["messages"] = []
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+    st.stop()
+
+active_role = _current_user["role"]
+selected_role_label = active_role.upper() if active_role == "hr" else active_role.title()
+
+# ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.title("🔐 Access Control")
-    selected_role_label = st.selectbox("Active Role (Demo Switcher)", ROLE_OPTIONS, index=0)
-    active_role = selected_role_label.lower()
-    st.caption(ROLE_ACCESS_SUMMARY[selected_role_label])
+    st.markdown(f"**{_current_user['full_name']}**")
+    st.caption(f"{_current_user['email']} • **ROLE: {selected_role_label.upper()}**")
+    st.caption(ROLE_ACCESS_SUMMARY.get(selected_role_label, f"Access: {selected_role_label} docs"))
+    if st.button("🚪 Sign Out", use_container_width=True):
+        _AUTH_STORE.revoke_session(_session_token)
+        st.session_state.pop("auth_token", None)
+        st.session_state["messages"] = []
+        st.rerun()
 
     st.divider()
     st.subheader("📊 System Status")
@@ -260,6 +336,7 @@ with st.sidebar:
         help="SSNs, API keys, bank details, cards, and phone numbers are always redacted.",
     )
     top_k = st.slider("Max retrieved chunks (top_k)", min_value=1, max_value=8, value=5)
+    search_mode = st.selectbox("Retrieval Mode", ["hybrid", "vector"], index=0, help="Hybrid fuses Vector + BM25 RRF.")
 
     st.divider()
     st.subheader("🧪 Quick Demo Prompts")
@@ -276,7 +353,12 @@ with st.sidebar:
         type=["pdf", "docx", "xlsx", "txt", "md"],
         help="Validated & saved to data/ with an authoritative RBAC manifest entry.",
     )
-    upload_role = st.selectbox("Document Access Role", ROLE_OPTIONS, index=0, key="upload_role")
+    allowed_upload_roles = (
+        ROLE_OPTIONS
+        if active_role == "admin"
+        else [r for r in ROLE_OPTIONS if r.lower() in {"employee", active_role}]
+    )
+    upload_role = st.selectbox("Document Access Role", allowed_upload_roles, index=0, key="upload_role")
     if st.button("Upload & Index", use_container_width=True, disabled=uploaded_file is None):
         if not key_ok:
             st.error("Set `GEMINI_API_KEY` in `.env` before indexing new files.")
@@ -301,10 +383,48 @@ with st.sidebar:
                             collection_name=COLLECTION_NAME,
                         )
                     st.success(f"Indexed **{dest_path.name}** ({n_chunks} chunks) for **{upload_role}**.")
+                    _AUDIT_STORE.log_event(
+                        user_email=_current_user["email"],
+                        role=active_role,
+                        event_type="upload",
+                        status="SUCCESS",
+                        query=f"Uploaded {dest_path.name} (tag={upload_role}, {n_chunks} chunks)",
+                        retrieved_count=n_chunks,
+                    )
                     st.rerun()
             except Exception:
                 logger.exception("Streamlit upload failed")
                 st.error("Upload failed due to an internal processing error. Check server logs.")
+
+    if active_role == "admin":
+        st.divider()
+        with st.expander("🗂️ Manage Documents (Admin)", expanded=False):
+            doc_files = sorted(
+                p.name for p in DATA_DIR.iterdir()
+                if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+            ) if DATA_DIR.exists() else []
+            if doc_files:
+                chosen_doc = st.selectbox("Select File", doc_files, key="admin_manage_doc")
+                current_role = infer_access_role(DATA_DIR / chosen_doc)
+                new_role = st.selectbox(
+                    "Set Role Tag",
+                    ["employee", "hr", "finance", "admin"],
+                    index=["employee", "hr", "finance", "admin"].index(current_role),
+                    key="admin_new_role",
+                )
+                mc1, mc2, mc3 = st.columns(3)
+                if mc1.button("Save Role", use_container_width=True):
+                    res = update_document_role(chosen_doc, new_role, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+                    st.success(f"Updated ({res['chunks_updated']} chunks)")
+                    st.rerun()
+                if mc2.button("Re-index", use_container_width=True, disabled=not key_ok):
+                    res = reindex_document(chosen_doc, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+                    st.success(f"Indexed {res['chunk_count']} chunks")
+                    st.rerun()
+                if mc3.button("Delete", use_container_width=True):
+                    res = delete_document(chosen_doc, data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME)
+                    st.warning(f"Deleted ({res['chunks_deleted']} chunks)")
+                    st.rerun()
 
     st.divider()
     if st.button("🗑️ Clear Chat History", use_container_width=True):
@@ -323,6 +443,26 @@ st.caption(
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
+
+# ---------------------------------------------------------------------------
+# Admin-Only Security Analytics Panel (Persistent SQLite Audit Store)
+# ---------------------------------------------------------------------------
+if active_role == "admin":
+    with st.expander("📊 Admin Security Analytics (Audit Dashboard)", expanded=False):
+        _analytics = _AUDIT_STORE.get_analytics()
+        _sum = _analytics["summary"]
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("Total Queries", _sum["total_queries"])
+        c2.metric("Guardrail Blocked", _sum["guardrail_blocked_count"])
+        c3.metric("RBAC Denied", _sum["no_permitted_data_count"])
+        c4.metric("Secrets Redacted", _sum["total_redactions"])
+        if _analytics["by_role"]:
+            import pandas as pd
+            st.bar_chart(pd.DataFrame(_analytics["by_role"]).set_index("role")[["allowed", "no_data", "blocked"]])
+        _recent = _AUDIT_STORE.get_events(viewer_role="admin", limit=25)
+        if _recent:
+            import pandas as pd
+            st.dataframe(pd.DataFrame(_recent)[["timestamp", "user_email", "role", "status", "query", "latency_ms", "triggered_rule"]], use_container_width=True)
 
 if not st.session_state.messages:
     st.info(
@@ -384,6 +524,8 @@ if user_query:
         else:
             with st.spinner(f"Running guardrails + RBAC search as {selected_role_label}..."):
                 try:
+                    if retriever is not None:
+                        retriever.mode = search_mode
                     resp = answer_question(
                         query=user_query,
                         role=active_role,
@@ -412,6 +554,17 @@ if user_query:
                     st.markdown(assistant_msg["content"])
                     _render_sources(assistant_msg)
                     st.session_state.messages.append(assistant_msg)
+                    _AUDIT_STORE.log_event(
+                        user_email=_current_user["email"],
+                        role=resp.role,
+                        event_type="query",
+                        status=resp.status,
+                        query=user_query,
+                        latency_ms=resp.latency_ms,
+                        retrieved_count=len(resp.retrieved_chunks),
+                        redaction_count=sum(cnt for _, cnt in redactions),
+                        triggered_rule=(resp.input_guardrail.matched_rule if resp.status == "GUARDRAIL BLOCKED" and resp.input_guardrail else None),
+                    )
                 except Exception:
                     logger.exception("RAG query failed in Streamlit UI")
                     err_msg = "An internal error occurred while answering your question. Please check server logs."

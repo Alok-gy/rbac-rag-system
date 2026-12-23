@@ -3,28 +3,21 @@ import TopNavBar from './components/TopNavBar'
 import GovernanceSidebar from './components/GovernanceSidebar'
 import ChatWorkspace from './components/ChatWorkspace'
 import AuditInspectorDrawer from './components/AuditInspectorDrawer'
+import LoginScreen from './components/LoginScreen'
+import SecurityAnalyticsView from './components/SecurityAnalyticsView'
 import {
   fetchHealth,
-  fetchRoles,
+  fetchMe,
   fetchDocuments,
   sendChatQuery,
   fetchAuditLog,
+  logoutUser,
+  setStoredToken,
 } from './lib/api'
 
 export default function App() {
-  const [roles, setRoles] = useState([
-    {
-      key: 'employee',
-      label: 'Employee',
-      clearance: 'Standard',
-      user_name: 'Alex Rivera',
-      user_title: 'Software Engineer',
-      initials: 'AR',
-      permitted_chunks: 0,
-      total_chunks: 0,
-    },
-  ])
-  const [activeRole, setActiveRole] = useState('employee')
+  const [authChecking, setAuthChecking] = useState(true)
+  const [user, setUser] = useState(null)
   const [health, setHealth] = useState(null)
   const [documentsData, setDocumentsData] = useState(null)
   const [loadingDocs, setLoadingDocs] = useState(true)
@@ -37,50 +30,92 @@ export default function App() {
 
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1024)
   const [inspectorOpen, setInspectorOpen] = useState(() => window.innerWidth >= 1280)
+  const [activeView, setActiveView] = useState('chat')
 
   const [useLlmGuardrail, setUseLlmGuardrail] = useState(true)
   const [redactEmails, setRedactEmails] = useState(false)
+  const [searchMode, setSearchMode] = useState('hybrid')
   const [backendError, setBackendError] = useState(null)
 
-  const refreshMetadata = useCallback(async (roleKey) => {
+  const activeRole = user?.role || 'employee'
+
+  // Check health and existing server-side session on mount.
+  useEffect(() => {
+    let active = true
+    ;(async () => {
+      try {
+        const h = await fetchHealth()
+        if (!active) return
+        setHealth(h)
+        setBackendError(null)
+        try {
+          const me = await fetchMe()
+          if (!active) return
+          setUser(me.user)
+        } catch {
+          if (active) {
+            setStoredToken('')
+            setUser(null)
+          }
+        }
+      } catch (err) {
+        if (!active) return
+        setBackendError(err.message || 'Unable to connect to backend API (port 8000).')
+      } finally {
+        if (active) setAuthChecking(false)
+      }
+    })()
+    return () => {
+      active = false
+    }
+  }, [])
+
+  const refreshMetadata = useCallback(async () => {
     try {
-      const [h, r, d, a] = await Promise.all([
+      const [h, d, a] = await Promise.all([
         fetchHealth(),
-        fetchRoles(),
-        fetchDocuments(roleKey),
-        fetchAuditLog(roleKey),
+        fetchDocuments(),
+        fetchAuditLog(),
       ])
       setHealth(h)
-      setRoles(r.roles || [])
       setDocumentsData(d)
       setAuditEntries(a.entries || [])
       setBackendError(null)
     } catch (err) {
-      setBackendError(err.message || 'Unable to connect to backend API (port 8000).')
+      if (err.status === 401) {
+        setStoredToken('')
+        setUser(null)
+        return
+      }
+      setBackendError(err.message || 'Unable to connect to backend API.')
     } finally {
       setLoadingDocs(false)
     }
   }, [])
 
   useEffect(() => {
+    if (!user) return
     let active = true
     ;(async () => {
       try {
-        const [h, r, d, a] = await Promise.all([
+        const [h, d, a] = await Promise.all([
           fetchHealth(),
-          fetchRoles(),
-          fetchDocuments(activeRole),
-          fetchAuditLog(activeRole),
+          fetchDocuments(),
+          fetchAuditLog(),
         ])
         if (!active) return
         setHealth(h)
-        setRoles(r.roles || [])
         setDocumentsData(d)
         setAuditEntries(a.entries || [])
         setBackendError(null)
       } catch (err) {
         if (!active) return
-        setBackendError(err.message || 'Unable to connect to backend API (port 8000).')
+        if (err.status === 401) {
+          setStoredToken('')
+          setUser(null)
+          return
+        }
+        setBackendError(err.message || 'Unable to connect to backend API.')
       } finally {
         if (active) setLoadingDocs(false)
       }
@@ -88,7 +123,27 @@ export default function App() {
     return () => {
       active = false
     }
-  }, [activeRole])
+  }, [user])
+
+  const handleAuthenticated = useCallback((authenticatedUser) => {
+    setUser(authenticatedUser)
+    setActiveView('chat')
+    setMessages([])
+    setSelectedMessageId(null)
+    setHighlightedSourceId(null)
+    setLoadingDocs(true)
+  }, [])
+
+  const handleLogout = useCallback(async () => {
+    await logoutUser()
+    setUser(null)
+    setActiveView('chat')
+    setMessages([])
+    setDocumentsData(null)
+    setAuditEntries([])
+    setSelectedMessageId(null)
+    setHighlightedSourceId(null)
+  }, [])
 
   const handleSend = useCallback(
     async (query) => {
@@ -105,10 +160,10 @@ export default function App() {
       try {
         const res = await sendChatQuery({
           query,
-          role: activeRole,
           topK: 5,
           useLlmGuardrail,
           redactEmails,
+          mode: searchMode,
         })
         const assistantMsg = {
           id: `a-${Date.now()}`,
@@ -117,9 +172,14 @@ export default function App() {
         }
         setMessages((prev) => [...prev, assistantMsg])
         setSelectedMessageId(assistantMsg.id)
-        const a = await fetchAuditLog(activeRole).catch(() => null)
+        const a = await fetchAuditLog().catch(() => null)
         if (a?.entries) setAuditEntries(a.entries)
       } catch (err) {
+        if (err.status === 401) {
+          setStoredToken('')
+          setUser(null)
+          return
+        }
         const errMsg = {
           id: `e-${Date.now()}`,
           sender: 'assistant',
@@ -135,8 +195,32 @@ export default function App() {
         setSending(false)
       }
     },
-    [activeRole, useLlmGuardrail, redactEmails]
+    [activeRole, useLlmGuardrail, redactEmails, searchMode]
   )
+
+  if (authChecking) {
+    return (
+      <div className="flex h-screen items-center justify-center bg-[#09090B] text-sm text-zinc-400">
+        Verifying session...
+      </div>
+    )
+  }
+
+  if (!user) {
+    return (
+      <>
+        {backendError && (
+          <div className="border-b border-rose-500/30 bg-rose-950/40 px-4 py-1.5 text-center text-xs text-rose-200">
+            Backend API unreachable: {backendError}
+          </div>
+        )}
+        <LoginScreen
+          onAuthenticated={handleAuthenticated}
+          demoMode={Boolean(health?.demo_mode)}
+        />
+      </>
+    )
+  }
 
   const selectedMessage =
     messages.find((m) => m.id === selectedMessageId && m.sender === 'assistant') ||
@@ -146,19 +230,20 @@ export default function App() {
   return (
     <div className="flex h-screen flex-col overflow-hidden bg-[#09090B] text-zinc-100">
       <TopNavBar
-        roles={roles}
-        activeRole={activeRole}
-        onRoleChange={(r) => setActiveRole(r)}
+        user={user}
         health={health}
         sidebarOpen={sidebarOpen}
         onToggleSidebar={() => setSidebarOpen((v) => !v)}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
+        onLogout={handleLogout}
+        activeView={activeView}
+        onChangeView={setActiveView}
       />
 
       {backendError && (
         <div className="border-b border-rose-500/30 bg-rose-950/40 px-4 py-1.5 text-center text-xs text-rose-200">
-          Backend API unreachable: {backendError} — Ensure <code>uvicorn api:app --port 8000</code> is running.
+          Backend API unreachable: {backendError}
         </div>
       )}
 
@@ -169,39 +254,47 @@ export default function App() {
           documentsData={documentsData}
           loadingDocs={loadingDocs}
           apiKeyConfigured={Boolean(health?.api_key_configured)}
-          onUploaded={() => refreshMetadata(activeRole)}
+          onUploaded={refreshMetadata}
         />
 
-        <ChatWorkspace
-          messages={messages}
-          loading={sending}
-          activeRole={activeRole}
-          onSend={handleSend}
-          onClear={() => {
-            setMessages([])
-            setSelectedMessageId(null)
-            setHighlightedSourceId(null)
-          }}
-          selectedMessageId={selectedMessage?.id}
-          onSelectMessage={(msg) => setSelectedMessageId(msg.id)}
-          onCitationClick={(msg, sourceId) => {
-            setSelectedMessageId(msg.id)
-            setHighlightedSourceId(sourceId)
-            setInspectorOpen(true)
-          }}
-          useLlmGuardrail={useLlmGuardrail}
-          onToggleLlmGuardrail={setUseLlmGuardrail}
-          redactEmails={redactEmails}
-          onToggleRedactEmails={setRedactEmails}
-        />
+        {activeView === 'analytics' && activeRole === 'admin' ? (
+          <SecurityAnalyticsView />
+        ) : (
+          <>
+            <ChatWorkspace
+              messages={messages}
+              loading={sending}
+              activeRole={activeRole}
+              onSend={handleSend}
+              onClear={() => {
+                setMessages([])
+                setSelectedMessageId(null)
+                setHighlightedSourceId(null)
+              }}
+              selectedMessageId={selectedMessage?.id}
+              onSelectMessage={(msg) => setSelectedMessageId(msg.id)}
+              onCitationClick={(msg, sourceId) => {
+                setSelectedMessageId(msg.id)
+                setHighlightedSourceId(sourceId)
+                setInspectorOpen(true)
+              }}
+              useLlmGuardrail={useLlmGuardrail}
+              onToggleLlmGuardrail={setUseLlmGuardrail}
+              redactEmails={redactEmails}
+              onToggleRedactEmails={setRedactEmails}
+              searchMode={searchMode}
+              onChangeSearchMode={setSearchMode}
+            />
 
-        <AuditInspectorDrawer
-          open={inspectorOpen}
-          onClose={() => setInspectorOpen(false)}
-          selectedMessage={selectedMessage}
-          auditEntries={auditEntries}
-          highlightedSourceId={highlightedSourceId}
-        />
+            <AuditInspectorDrawer
+              open={inspectorOpen}
+              onClose={() => setInspectorOpen(false)}
+              selectedMessage={selectedMessage}
+              auditEntries={auditEntries}
+              highlightedSourceId={highlightedSourceId}
+            />
+          </>
+        )}
       </div>
     </div>
   )

@@ -11,10 +11,17 @@ import {
   Loader2,
   AlertCircle,
   Shield,
+  RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import { useState, useRef } from 'react'
 import { getRoleStyle } from '../lib/rbacTheme'
-import { uploadDocument } from '../lib/api'
+import {
+  uploadDocument,
+  updateDocumentRole,
+  reindexDocument,
+  deleteDocument,
+} from '../lib/api'
 
 const ACCESS_OPTIONS = [
   { key: 'employee', label: 'Employee (Standard)' },
@@ -43,19 +50,25 @@ export default function GovernanceSidebar({
   const [uploadRole, setUploadRole] = useState('employee')
   const [dragActive, setDragActive] = useState(false)
   const [uploading, setUploading] = useState(false)
-  const [uploadFeedback, setUploadFeedback] = useState(null)
+  const [feedback, setFeedback] = useState(null)
   const [hideRestricted, setHideRestricted] = useState(false)
+  const [busyDoc, setBusyDoc] = useState('')
+  const [confirmDelete, setConfirmDelete] = useState('')
   const fileInputRef = useRef(null)
 
   if (!open) return null
 
+  const isAdmin = activeRole === 'admin'
   const docs = documentsData?.documents || []
   const visibleDocs = hideRestricted ? docs.filter((d) => d.accessible) : docs
+  const permittedUploadOptions = isAdmin
+    ? ACCESS_OPTIONS
+    : ACCESS_OPTIONS.filter((opt) => opt.key === 'employee' || opt.key === activeRole)
 
   function handleFilePicked(file) {
     if (!file) return
     setSelectedFile(file)
-    setUploadFeedback(null)
+    setFeedback(null)
   }
 
   function handleDrop(e) {
@@ -68,10 +81,10 @@ export default function GovernanceSidebar({
   async function handleUpload() {
     if (!selectedFile) return
     setUploading(true)
-    setUploadFeedback(null)
+    setFeedback(null)
     try {
       const res = await uploadDocument(selectedFile, uploadRole)
-      setUploadFeedback({
+      setFeedback({
         type: 'success',
         message: `Indexed ${res.filename} (${res.chunk_count} chunks) as ${res.access_level}.`,
       })
@@ -79,12 +92,63 @@ export default function GovernanceSidebar({
       if (fileInputRef.current) fileInputRef.current.value = ''
       onUploaded?.()
     } catch (err) {
-      setUploadFeedback({
-        type: 'error',
-        message: err.message,
-      })
+      setFeedback({ type: 'error', message: err.message })
     } finally {
       setUploading(false)
+    }
+  }
+
+  async function handleRoleChange(filename, newRole) {
+    setBusyDoc(filename)
+    setFeedback(null)
+    try {
+      const res = await updateDocumentRole(filename, newRole)
+      setFeedback({
+        type: 'success',
+        message: `Updated ${res.filename} → ${res.access_level} (${res.chunks_updated} chunks).`,
+      })
+      onUploaded?.()
+    } catch (err) {
+      setFeedback({ type: 'error', message: err.message })
+    } finally {
+      setBusyDoc('')
+    }
+  }
+
+  async function handleReindex(filename, all = false) {
+    setBusyDoc(all ? '__ALL__' : filename)
+    setFeedback(null)
+    try {
+      const res = await reindexDocument({ filename, all })
+      setFeedback({
+        type: 'success',
+        message: all
+          ? `Re-indexed all documents (${res.total_chunks} total chunks).`
+          : `Re-indexed ${res.filename} (${res.chunk_count} chunks).`,
+      })
+      onUploaded?.()
+    } catch (err) {
+      setFeedback({ type: 'error', message: err.message })
+    } finally {
+      setBusyDoc('')
+    }
+  }
+
+  async function handleDelete(filename) {
+    setBusyDoc(filename)
+    setFeedback(null)
+    setConfirmDelete('')
+    try {
+      const res = await deleteDocument(filename)
+      setFeedback({
+        type: 'success',
+        message: `Deleted ${res.filename} (${res.chunks_deleted} chunks removed).`,
+      })
+      onUploaded?.()
+    } catch (err) {
+      setFeedback({ type: 'error', message: err.message })
+    } finally {
+      setBusyDoc('')
     }
   }
 
@@ -102,11 +166,10 @@ export default function GovernanceSidebar({
           </span>
         </div>
         <p className="mt-1 text-[11px] text-zinc-500">
-          Dynamic clearance enforcement for role{' '}
+          {isAdmin ? 'Admin management enabled • ' : 'Clearance scope • '}
           <span className="font-mono font-medium text-zinc-300">
             {activeRole.toUpperCase()}
           </span>
-          .
         </p>
       </div>
 
@@ -120,7 +183,7 @@ export default function GovernanceSidebar({
           onDragLeave={() => setDragActive(false)}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
-          className={`cursor-pointer rounded-xl border border-dashed p-3.5 text-center transition-all ${
+          className={`cursor-pointer rounded-xl border border-dashed p-3 text-center transition-all ${
             dragActive
               ? 'border-indigo-400 bg-indigo-500/10'
               : 'border-zinc-700/80 bg-[#18181B]/70 hover:border-zinc-600 hover:bg-[#18181B]'
@@ -134,24 +197,21 @@ export default function GovernanceSidebar({
             onChange={(e) => handleFilePicked(e.target.files?.[0])}
           />
           <UploadCloud className="mx-auto h-5 w-5 text-indigo-400" />
-          <div className="mt-1.5 text-xs font-medium text-zinc-200">
+          <div className="mt-1 text-xs font-medium text-zinc-200">
             {selectedFile ? selectedFile.name : 'Drop file or click to upload'}
           </div>
           <div className="mt-0.5 text-[10px] text-zinc-500">
-            PDF, DOCX, XLSX, TXT, MD
+            PDF, DOCX, XLSX, TXT, MD (max 10 MB)
           </div>
         </div>
 
-        <div className="mt-2.5 flex flex-col gap-2">
-          <label className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
-            Required Clearance Level
-          </label>
+        <div className="mt-2 flex flex-col gap-2">
           <select
             value={uploadRole}
             onChange={(e) => setUploadRole(e.target.value)}
             className="w-full rounded-lg border border-zinc-800 bg-[#18181B] px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-indigo-500/60"
           >
-            {ACCESS_OPTIONS.map((opt) => (
+            {permittedUploadOptions.map((opt) => (
               <option key={opt.key} value={opt.key}>
                 {opt.label}
               </option>
@@ -166,7 +226,7 @@ export default function GovernanceSidebar({
             {uploading ? (
               <>
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                Indexing into ChromaDB...
+                Indexing...
               </>
             ) : (
               'Ingest & Tag Document'
@@ -179,44 +239,57 @@ export default function GovernanceSidebar({
             </p>
           )}
 
-          {uploadFeedback && (
+          {feedback && (
             <div
               className={`flex items-start gap-1.5 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                uploadFeedback.type === 'success'
+                feedback.type === 'success'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                   : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
               }`}
             >
-              {uploadFeedback.type === 'success' ? (
+              {feedback.type === 'success' ? (
                 <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               ) : (
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
               )}
-              <span>{uploadFeedback.message}</span>
+              <span>{feedback.message}</span>
             </div>
           )}
         </div>
       </div>
 
       {/* Document List Header */}
-      <div className="flex items-center justify-between px-4 py-2.5">
+      <div className="flex items-center justify-between gap-2 px-4 py-2.5">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
           Knowledge Base
         </span>
-        <button
-          onClick={() => setHideRestricted((v) => !v)}
-          className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
-        >
-          {hideRestricted ? (
-            <>
-              <Eye className="h-3 w-3" /> Show Locked
-            </>
-          ) : (
-            <>
-              <EyeOff className="h-3 w-3" /> Hide Locked
-            </>
+        <div className="flex items-center gap-1.5">
+          {isAdmin && (
+            <button
+              onClick={() => handleReindex('', true)}
+              disabled={busyDoc === '__ALL__' || !apiKeyConfigured}
+              title="Re-index all documents"
+              className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-indigo-300 transition-colors hover:border-indigo-500/40 disabled:opacity-40"
+            >
+              <RefreshCw className={`h-2.5 w-2.5 ${busyDoc === '__ALL__' ? 'animate-spin' : ''}`} />
+              All
+            </button>
           )}
-        </button>
+          <button
+            onClick={() => setHideRestricted((v) => !v)}
+            className="flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[10px] font-medium text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
+          >
+            {hideRestricted ? (
+              <>
+                <Eye className="h-3 w-3" /> Show
+              </>
+            ) : (
+              <>
+                <EyeOff className="h-3 w-3" /> Hide
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {/* Document Cards */}
@@ -236,10 +309,13 @@ export default function GovernanceSidebar({
           visibleDocs.map((doc) => {
             const rStyle = getRoleStyle(doc.access_role)
             const locked = !doc.accessible
+            const isBusy = busyDoc === doc.filename
+            const confirming = confirmDelete === doc.filename
+
             return (
               <div
                 key={doc.filename}
-                className={`group rounded-xl border p-2.5 transition-all ${
+                className={`rounded-xl border p-2.5 transition-all ${
                   locked
                     ? 'border-zinc-800/60 bg-zinc-950/60 opacity-65'
                     : 'border-zinc-800 bg-[#18181B] hover:border-zinc-700'
@@ -287,6 +363,52 @@ export default function GovernanceSidebar({
                     </div>
                   </div>
                 </div>
+
+                {/* Admin Document Management Controls */}
+                {isAdmin && (
+                  <div className="mt-2 flex items-center gap-1.5 border-t border-zinc-800/80 pt-2">
+                    <select
+                      aria-label={`Change role for ${doc.filename}`}
+                      value={doc.access_role}
+                      disabled={isBusy}
+                      onChange={(e) => handleRoleChange(doc.filename, e.target.value)}
+                      className="min-w-0 flex-1 rounded border border-zinc-800 bg-[#09090B] px-1.5 py-0.5 text-[10px] text-zinc-300 outline-none focus:border-indigo-500/50"
+                    >
+                      <option value="employee">Employee</option>
+                      <option value="hr">HR</option>
+                      <option value="finance">Finance</option>
+                      <option value="admin">Admin</option>
+                    </select>
+
+                    <button
+                      onClick={() => handleReindex(doc.filename, false)}
+                      disabled={isBusy || !apiKeyConfigured}
+                      title="Re-index document"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-zinc-800 bg-[#09090B] text-zinc-400 transition-colors hover:border-indigo-500/40 hover:text-indigo-300 disabled:opacity-40"
+                    >
+                      <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
+                    </button>
+
+                    {confirming ? (
+                      <button
+                        onClick={() => handleDelete(doc.filename)}
+                        disabled={isBusy}
+                        className="shrink-0 rounded border border-rose-500/50 bg-rose-600/20 px-1.5 py-0.5 text-[10px] font-semibold text-rose-300 hover:bg-rose-600/30"
+                      >
+                        Confirm
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => setConfirmDelete(doc.filename)}
+                        disabled={isBusy}
+                        title="Delete document"
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded border border-zinc-800 bg-[#09090B] text-zinc-400 transition-colors hover:border-rose-500/40 hover:text-rose-400 disabled:opacity-40"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )
           })
