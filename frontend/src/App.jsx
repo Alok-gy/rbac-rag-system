@@ -217,6 +217,7 @@ export default function App() {
         <LoginScreen
           onAuthenticated={handleAuthenticated}
           demoMode={Boolean(health?.demo_mode)}
+          googleClientId={health?.google_client_id || ''}
         />
       </>
     )

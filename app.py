@@ -246,7 +246,7 @@ _current_user = _AUTH_STORE.get_user_by_token(_session_token)
 if _current_user is None:
     st.title("🔐 NovaTech Sentinel — Sign In")
     st.caption("RBAC-Secured Enterprise RAG • Server-Verified Authentication")
-    tab_login, tab_reg = st.tabs(["Sign In", "Create Account"])
+    tab_login, tab_reg, tab_forgot = st.tabs(["Sign In", "Create Account", "Forgot Password"])
 
     with tab_login:
         with st.form("login_form"):
@@ -286,6 +286,30 @@ if _current_user is None:
                 st.session_state["auth_token"] = tok
                 st.session_state["messages"] = []
                 st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+
+    with tab_forgot:
+        with st.form("forgot_form"):
+            fp_email = st.text_input("Registered Work Email", key="fp_email")
+            fp_sub = st.form_submit_button("Request Reset Token", use_container_width=True)
+        if fp_sub:
+            info = _AUTH_STORE.create_password_reset(fp_email, ttl_minutes=15)
+            st.success("If an active account exists, a 15-minute single-use reset token has been issued.")
+            if info and _DEMO_MODE:
+                st.code(info[0], language=None)
+                st.caption("Shown only in DEMO_MODE=true for local testing.")
+        with st.form("reset_form"):
+            r_tok = st.text_input("Reset Token", key="r_tok")
+            r_new = st.text_input("New Password (min 8 chars)", type="password", key="r_new")
+            r_sub = st.form_submit_button("Update Password", use_container_width=True)
+        if r_sub:
+            try:
+                updated = _AUTH_STORE.reset_password_with_token(r_tok, r_new)
+                if updated is None:
+                    st.error("Invalid or expired reset token.")
+                else:
+                    st.success("Password updated and all prior sessions revoked. You can now sign in.")
             except ValueError as exc:
                 st.error(str(exc))
     st.stop()

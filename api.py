@@ -11,9 +11,12 @@ Run:
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import time
+import urllib.parse
+import urllib.request
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -194,7 +197,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             limit = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", str(RATE_LIMIT_CHAT_PER_MIN)))
         elif path == "/api/documents/upload" and request.method == "POST":
             limit = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", str(RATE_LIMIT_UPLOAD_PER_MIN)))
-        elif path in {"/api/auth/login", "/api/auth/register"} and request.method == "POST":
+        elif path in {
+            "/api/auth/login",
+            "/api/auth/register",
+            "/api/auth/forgot-password",
+            "/api/auth/reset-password",
+            "/api/auth/google",
+        } and request.method == "POST":
             limit = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", str(RATE_LIMIT_AUTH_PER_MIN)))
 
         if limit > 0:
@@ -296,6 +305,8 @@ async def health(request: Request) -> JSONResponse:
             "max_distance": DEFAULT_MAX_DISTANCE,
             "langsmith_tracing": os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
             "demo_mode": _demo_mode_enabled(),
+            "google_client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip(),
+            "google_oauth_configured": bool(os.getenv("GOOGLE_CLIENT_ID", "").strip()),
             "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
             "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
         }
@@ -400,6 +411,136 @@ async def auth_me(request: Request) -> JSONResponse:
     if err_resp is not None or user is None:
         return err_resp
     return JSONResponse({"user": _enrich_user(user), "demo_mode": _demo_mode_enabled()})
+
+
+def _verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
+    """Verify a Google ID token server-side via Google's tokeninfo endpoint."""
+    query = urllib.parse.urlencode({"id_token": id_token})
+    url = f"https://oauth2.googleapis.com/tokeninfo?{query}"
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+
+    if data.get("aud") != expected_client_id:
+        raise ValueError("Google token audience mismatch.")
+    if data.get("iss") not in {"https://accounts.google.com", "accounts.google.com"}:
+        raise ValueError("Invalid Google token issuer.")
+    if str(data.get("email_verified", "")).lower() != "true":
+        raise ValueError("Google email is not verified.")
+    exp = int(data.get("exp", 0))
+    if exp <= int(time.time()):
+        raise ValueError("Google token has expired.")
+    return {
+        "email": str(data.get("email") or ""),
+        "name": str(data.get("name") or ""),
+    }
+
+
+async def auth_forgot_password(request: Request) -> JSONResponse:
+    _ensure_demo_users_seeded()
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    email = str(body.get("email") or "").strip().lower()
+    reset_info = AUTH_STORE.create_password_reset(email, ttl_minutes=15)
+
+    # Log request without exposing raw token.
+    _record_audit_entry({
+        "user_email": email[:120],
+        "role": "anonymous",
+        "event_type": "auth_reset_request",
+        "status": "SUCCESS",
+        "query": "Password reset requested",
+    })
+
+    payload: dict = {
+        "message": "If an active account exists for that email, a password reset token has been issued (valid 15 min)."
+    }
+    # Only include the raw reset token directly in DEMO_MODE when SMTP isn't wired up.
+    if reset_info is not None and _demo_mode_enabled() and not os.getenv("SMTP_HOST"):
+        payload["demo_reset_token"] = reset_info[0]
+        payload["expires_at"] = reset_info[1]
+    return JSONResponse(payload)
+
+
+async def auth_reset_password(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    raw_token = str(body.get("token") or "").strip()
+    new_password = str(body.get("new_password") or "")
+    try:
+        user = AUTH_STORE.reset_password_with_token(raw_token, new_password)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    if user is None:
+        return JSONResponse({"error": "Invalid or expired password reset token."}, status_code=400)
+
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "auth_reset_complete",
+        "status": "SUCCESS",
+        "query": "Password reset completed (all prior sessions revoked)",
+    })
+    return JSONResponse({"message": "Password updated successfully. Please sign in with your new password."})
+
+
+async def auth_google(request: Request) -> JSONResponse:
+    client_id = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+    if not client_id:
+        return JSONResponse(
+            {
+                "error": (
+                    "Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID in .env "
+                    "with a Google OAuth 2.0 Web Client ID."
+                )
+            },
+            status_code=503,
+        )
+
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    credential = str(body.get("credential") or "").strip()
+    if not credential:
+        return JSONResponse({"error": "Missing Google ID token credential."}, status_code=400)
+
+    try:
+        claims = _verify_google_id_token(credential, client_id)
+        user = AUTH_STORE.get_or_create_google_user(claims["email"], claims["name"])
+    except ValueError as exc:
+        _record_audit_entry({
+            "user_email": "google-oauth",
+            "role": "anonymous",
+            "event_type": "auth_failed",
+            "status": "DENIED",
+            "query": "Rejected Google Sign-In token",
+            "triggered_rule": "google_token_invalid",
+        })
+        return JSONResponse({"error": str(exc)}, status_code=401)
+    except Exception:
+        logger.exception("Google token verification request failed")
+        return JSONResponse({"error": "Unable to verify Google Sign-In right now."}, status_code=502)
+
+    token, expires_at = AUTH_STORE.create_session(user["id"])
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": "auth_login",
+        "status": "SUCCESS",
+        "query": "Signed in via Google OAuth",
+    })
+    resp = JSONResponse({"token": token, "expires_at": expires_at, "user": _enrich_user(user)})
+    _set_session_cookie(resp, token)
+    return resp
 
 
 async def get_roles(request: Request) -> JSONResponse:
@@ -1045,6 +1186,9 @@ routes = [
     Route("/api/auth/register", auth_register, methods=["POST"]),
     Route("/api/auth/logout", auth_logout, methods=["POST"]),
     Route("/api/auth/me", auth_me, methods=["GET"]),
+    Route("/api/auth/forgot-password", auth_forgot_password, methods=["POST"]),
+    Route("/api/auth/reset-password", auth_reset_password, methods=["POST"]),
+    Route("/api/auth/google", auth_google, methods=["POST"]),
     Route("/api/auth/demo-accounts", auth_demo_accounts, methods=["GET"]),
     Route("/api/roles", get_roles, methods=["GET"]),
     Route("/api/documents", list_documents, methods=["GET"]),

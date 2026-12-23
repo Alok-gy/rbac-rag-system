@@ -70,6 +70,36 @@ export async function registerUser({ email, password, fullName, jobTitle }) {
   return data
 }
 
+export async function requestPasswordReset(email) {
+  const res = await fetch(`${API_BASE}/auth/forgot-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  })
+  return parseJsonOrThrow(res)
+}
+
+export async function confirmPasswordReset({ token, newPassword }) {
+  const res = await fetch(`${API_BASE}/auth/reset-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token, new_password: newPassword }),
+  })
+  return parseJsonOrThrow(res)
+}
+
+export async function googleSignIn(credential) {
+  const res = await fetch(`${API_BASE}/auth/google`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credential }),
+  })
+  const data = await parseJsonOrThrow(res)
+  if (data.token) setStoredToken(data.token)
+  return data
+}
+
 export async function logoutUser() {
   try {
     await fetch(`${API_BASE}/auth/logout`, {

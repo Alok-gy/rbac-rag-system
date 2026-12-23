@@ -269,8 +269,60 @@ def test_auth_and_api_hardening() -> None:
                 ]
                 assert auth_codes == [401, 401, 429], f"Unexpected auth rate limits: {auth_codes}"
 
+            # 18. Forgot / Reset Password security (no enumeration, hashed token, single-use, session revocation)
             api_module._RATE_BUCKETS.clear()
-    print("[PASS] 7-16. Auth 401 gate, scrypt/SHA-256 DB storage, mass-assignment block, role spoofing blocked, revocation, audit isolation & SQLite redaction, analytics 403/200, upload 403, top_k=400, rate limit=429")
+            # Unknown email returns same generic 200 without demo_reset_token
+            fp_unknown = client.post("/api/auth/forgot-password", json={"email": "ghost@novatech.example"})
+            assert fp_unknown.status_code == 200 and "demo_reset_token" not in fp_unknown.json()
+
+            # DEMO_MODE=false NEVER returns raw demo_reset_token even for a real account
+            with patch.dict(os.environ, {"DEMO_MODE": "false"}):
+                fp_prod = client.post("/api/auth/forgot-password", json={"email": "m.chen@novatech.example"})
+                assert fp_prod.status_code == 200 and "demo_reset_token" not in fp_prod.json()
+
+            # DEMO_MODE=true returns token for local testing; raw token NOT stored in SQLite
+            fp_demo = client.post("/api/auth/forgot-password", json={"email": "m.chen@novatech.example"})
+            reset_tok = fp_demo.json()["demo_reset_token"]
+            conn = sqlite3.connect(str(temp_store.db_path))
+            reset_hashes = [r[0] for r in conn.execute("SELECT token_hash FROM password_resets").fetchall()]
+            conn.close()
+            assert reset_tok not in reset_hashes
+            assert hashlib.sha256(reset_tok.encode()).hexdigest() in reset_hashes
+
+            # Complete reset -> revokes old admin session & rejects token reuse
+            rp = client.post(
+                "/api/auth/reset-password",
+                json={"token": reset_tok, "new_password": "BrandNewPassword!99"},
+            )
+            assert rp.status_code == 200, rp.text
+            assert client.get("/api/auth/me", headers=adm_headers).status_code == 401
+            rp_reuse = client.post(
+                "/api/auth/reset-password",
+                json={"token": reset_tok, "new_password": "AnotherPassword!99"},
+            )
+            assert rp_reuse.status_code == 400
+            # New password works
+            re_login = client.post(
+                "/api/auth/login",
+                json={"email": "m.chen@novatech.example", "password": "BrandNewPassword!99"},
+            )
+            assert re_login.status_code == 200
+
+            # 19. Google Sign-In endpoint (503 unconfigured; verified token provisions least-privilege employee)
+            g_unconf = client.post("/api/auth/google", json={"credential": "fake-id-token"})
+            assert g_unconf.status_code == 503
+            with patch.dict(os.environ, {"GOOGLE_CLIENT_ID": "test-client-id.apps.googleusercontent.com"}), \
+                 patch.object(
+                     api_module,
+                     "_verify_google_id_token",
+                     return_value={"email": "new.google@novatech.example", "name": "Google Tester"},
+                 ):
+                g_ok = client.post("/api/auth/google", json={"credential": "valid-mock-id-token"})
+                assert g_ok.status_code == 200, g_ok.text
+                assert g_ok.json()["user"]["role"] == "employee"
+
+            api_module._RATE_BUCKETS.clear()
+    print("[PASS] 7-19. Auth 401 gate, scrypt/SHA-256 DB storage, reset flow & session revocation, Google OAuth least-privilege, audit isolation & analytics, rate limit=429")
 
 
 def test_streamlit_html_escaping() -> None:

@@ -137,6 +137,15 @@ class AuthStore:
                     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                 );
                 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+                CREATE TABLE IF NOT EXISTS password_resets (
+                    token_hash TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    expires_at TEXT NOT NULL,
+                    used INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_resets_user_id ON password_resets(user_id);
                 """
             )
 
@@ -267,6 +276,113 @@ class AuthStore:
         token_hash = _hash_token(raw_token)
         with self._connect() as conn:
             conn.execute("UPDATE sessions SET revoked = 1 WHERE token_hash = ?", (token_hash,))
+
+    def revoke_all_user_sessions(self, user_id: int) -> None:
+        """Revoke all active sessions for a user (used after password reset)."""
+        with self._connect() as conn:
+            conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (user_id,))
+
+    def create_password_reset(self, email: str, ttl_minutes: int = 15) -> tuple[str, str] | None:
+        """Create a single-use password reset token (SHA-256 hashed in DB).
+
+        Returns (raw_token, expires_at_iso) for active accounts, or None.
+        Callers must return a generic message regardless to prevent user enumeration.
+        """
+        norm_email = (email or "").strip().lower()
+        if not norm_email:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE email = ? AND is_active = 1",
+                (norm_email,),
+            ).fetchone()
+            if row is None:
+                return None
+            user_id = int(row["id"])
+            raw_token = secrets.token_urlsafe(32)
+            token_hash = _hash_token(raw_token)
+            now = _utcnow()
+            expires = now + timedelta(minutes=ttl_minutes)
+            # Invalidate prior unused reset tokens for this user.
+            conn.execute(
+                "UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0",
+                (user_id,),
+            )
+            conn.execute(
+                """
+                INSERT INTO password_resets (token_hash, user_id, created_at, expires_at, used)
+                VALUES (?, ?, ?, ?, 0)
+                """,
+                (token_hash, user_id, now.isoformat(), expires.isoformat()),
+            )
+            return raw_token, expires.isoformat()
+
+    def reset_password_with_token(self, raw_token: str, new_password: str) -> dict | None:
+        """Consume a valid single-use reset token, update password, and revoke all sessions."""
+        if not raw_token:
+            return None
+        if len(new_password or "") < MIN_PASSWORD_LENGTH:
+            raise ValueError(f"New password must be at least {MIN_PASSWORD_LENGTH} characters.")
+
+        token_hash = _hash_token(raw_token.strip())
+        now_iso = _utcnow().isoformat()
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT pr.user_id, u.* FROM password_resets pr
+                JOIN users u ON u.id = pr.user_id
+                WHERE pr.token_hash = ?
+                  AND pr.used = 0
+                  AND pr.expires_at > ?
+                  AND u.is_active = 1
+                """,
+                (token_hash, now_iso),
+            ).fetchone()
+            if row is None:
+                return None
+            user_id = int(row["user_id"])
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?",
+                (hash_password(new_password), user_id),
+            )
+            conn.execute(
+                "UPDATE password_resets SET used = 1 WHERE token_hash = ?",
+                (token_hash,),
+            )
+            # Force re-login on every device after a password change.
+            conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (user_id,))
+            return self._public_user(row)
+
+    def get_or_create_google_user(self, email: str, full_name: str = "") -> dict:
+        """Sign in or provision a verified Google user (new accounts strictly start as 'employee')."""
+        norm_email = (email or "").strip().lower()
+        if not EMAIL_RE.match(norm_email):
+            raise ValueError("Invalid verified Google email.")
+
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (norm_email,),
+            ).fetchone()
+            if existing is not None:
+                if int(existing["is_active"]) != 1:
+                    raise ValueError("Account is disabled.")
+                return self._public_user(existing)
+
+            display_name = (full_name or norm_email.split("@")[0]).strip()[:80] or "Google User"
+            # Assign random unusable password so Google-only accounts cannot be password-guessed.
+            unusable_hash = hash_password(secrets.token_urlsafe(32))
+            now = _utcnow().isoformat()
+            cur = conn.execute(
+                """
+                INSERT INTO users
+                    (email, full_name, job_title, initials, role, password_hash, is_active, created_at)
+                VALUES (?, ?, 'Employee', ?, 'employee', ?, 1, ?)
+                """,
+                (norm_email, display_name, _initials(display_name), unusable_hash, now),
+            )
+            row = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+            return self._public_user(row)
 
     def list_demo_accounts(self) -> list[dict]:
         """Return safe non-secret demo account summaries (no passwords/hashes)."""
