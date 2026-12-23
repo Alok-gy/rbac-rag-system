@@ -1,0 +1,21 @@
+# Secrets & local state (NEVER bake into image)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local environments & caches
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.git/
+.gitignore
+
+# Generated runtime artifacts
+chroma_db/
+eval_results/
+*.log
+
+# Frontend (hosted separately on Vercel)
+frontend/
