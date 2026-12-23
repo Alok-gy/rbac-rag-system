@@ -589,9 +589,19 @@ if user_query:
                         redaction_count=sum(cnt for _, cnt in redactions),
                         triggered_rule=(resp.input_guardrail.matched_rule if resp.status == "GUARDRAIL BLOCKED" and resp.input_guardrail else None),
                     )
-                except Exception:
+                except Exception as exc:
                     logger.exception("RAG query failed in Streamlit UI")
-                    err_msg = "An internal error occurred while answering your question. Please check server logs."
+                    err_low = str(exc).lower()
+                    if "429" in err_low or "quota" in err_low or "resource_exhausted" in err_low:
+                        err_msg = "Gemini API rate limit / quota reached. Please wait a minute and try again."
+                    elif "api_key" in err_low or "api key" in err_low or "401" in err_low or "permission" in err_low:
+                        err_msg = "Gemini API key was rejected or is missing. Check `GEMINI_API_KEY` in `.env` or Streamlit Secrets."
+                    elif "not_found" in err_low or "404" in err_low:
+                        err_msg = "Configured Gemini model was not found. Check `GEMINI_MODEL` (`gemini-3.5-flash-lite`) in `.env` / Secrets."
+                    elif "collection" in err_low or "does not exist" in err_low:
+                        err_msg = "ChromaDB index was updated/reset. Please restart or reboot the app and try again."
+                    else:
+                        err_msg = f"An internal error occurred ({type(exc).__name__}). Please check server logs."
                     st.error(err_msg)
                     st.session_state.messages.append(
                         {
