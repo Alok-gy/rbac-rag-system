@@ -1,0 +1,27 @@
+# Core LLM & Embeddings (official Google GenAI SDK)
+google-genai>=1.0.0
+
+# Vector Store
+chromadb>=1.0.0
+
+# Document Parsing & Sample Data Generation
+pypdf>=5.0.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+pandas>=2.2.0
+reportlab>=4.2.0
+
+# Web UIs & REST API Bridge
+streamlit>=1.40.0
+starlette>=0.40.0
+uvicorn>=0.30.0
+python-multipart>=0.0.12
+
+# Environment & Observability
+python-dotenv>=1.0.0
+langsmith>=0.3.0
+
+# Optional evaluation stack (installed/verified in Phase 6 to avoid Python 3.13 conflicts early):
+# ragas>=0.2.0
+# datasets>=3.0.0
+# langchain-google-genai>=2.0.0

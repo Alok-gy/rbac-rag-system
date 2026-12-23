@@ -1,0 +1,783 @@
+r"""Lightweight Starlette/Uvicorn REST API bridge for the React Enterprise UI.
+
+Wraps the existing Phase 1-4 Python modules (`ingest.py`, `retriever.py`,
+`guardrails.py`, `citations.py`, `rag.py`) without altering the Streamlit app
+or weakening RBAC enforcement. Uses `starlette` + `uvicorn` (already installed
+in venv via chromadb).
+
+Run:
+    .\venv\Scripts\uvicorn.exe api:app --host 127.0.0.1 --port 8000 --reload
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from citations import format_context_block, verify_citations
+from guardrails import check_input, redact_output
+from ingest import (
+    CHROMA_DIR,
+    COLLECTION_NAME,
+    DATA_DIR,
+    DEFAULT_EMBED_MODEL,
+    MAX_UPLOAD_BYTES,
+    ROLE_FLAGS,
+    SUPPORTED_EXTENSIONS,
+    infer_access_role,
+    ingest_file,
+    save_uploaded_file_safely,
+    validate_upload_bytes,
+)
+from rag import DEFAULT_LLM_MODEL, SYSTEM_INSTRUCTION, _build_user_prompt, gemini_generate
+from retriever import DEFAULT_MAX_DISTANCE, DEFAULT_TOP_K, RBACRetriever, ROLE_TO_FLAG, VALID_ROLES
+
+load_dotenv()
+
+logger = logging.getLogger(__name__)
+DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+RATE_LIMIT_CHAT_PER_MIN = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "20"))
+RATE_LIMIT_UPLOAD_PER_MIN = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", "5"))
+_RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+
+ROLE_PROFILES: dict[str, dict] = {
+    "employee": {
+        "key": "employee",
+        "label": "Employee",
+        "clearance": "Standard",
+        "user_name": "Alex Rivera",
+        "user_title": "Software Engineer",
+        "user_email": "a.rivera@novatech.example",
+        "initials": "AR",
+        "allowed_levels": ["Employee"],
+        "description": "Access to general company policies, onboarding, and IT guides.",
+    },
+    "hr": {
+        "key": "hr",
+        "label": "HR",
+        "clearance": "Confidential-HR",
+        "user_name": "Ananya Sharma",
+        "user_title": "Director of People Ops",
+        "user_email": "a.sharma@novatech.example",
+        "initials": "AS",
+        "allowed_levels": ["Employee", "HR"],
+        "description": "Access to general employee docs plus compensation bands and HR directory.",
+    },
+    "finance": {
+        "key": "finance",
+        "label": "Finance",
+        "clearance": "Restricted-Finance",
+        "user_name": "Rajesh Patel",
+        "user_title": "Corporate Controller",
+        "user_email": "r.patel@novatech.example",
+        "initials": "RP",
+        "allowed_levels": ["Employee", "Finance"],
+        "description": "Access to general employee docs plus financial reports and bonus allocations.",
+    },
+    "admin": {
+        "key": "admin",
+        "label": "Admin",
+        "clearance": "Full-Admin",
+        "user_name": "Maya Chen",
+        "user_title": "CFO / Security Admin",
+        "user_email": "m.chen@novatech.example",
+        "initials": "MC",
+        "allowed_levels": ["Employee", "HR", "Finance", "Admin"],
+        "description": "Unrestricted enterprise governance access across all classification tiers.",
+    },
+}
+
+# In-memory audit log (never stores raw secrets or unauthorized chunk content).
+AUDIT_LOG: deque[dict] = deque(maxlen=100)
+
+
+def _api_key_configured() -> bool:
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    return bool(key) and key != "your_gemini_api_key_here"
+
+
+def _demo_mode_enabled() -> bool:
+    return os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+
+
+def _resolve_request_role(requested_role: str | None) -> tuple[str | None, JSONResponse | None]:
+    """Enforce DEMO_MODE gate and strict role allowlist."""
+    role = (requested_role or "employee").strip().lower()
+    if role not in VALID_ROLES:
+        return None, JSONResponse({"error": f"Invalid role '{role}'."}, status_code=400)
+    if not _demo_mode_enabled() and role != "employee":
+        return None, JSONResponse(
+            {
+                "error": (
+                    "Client-supplied elevated roles are disabled when DEMO_MODE=false. "
+                    "Configure server-side authentication before enabling multi-role access."
+                )
+            },
+            status_code=403,
+        )
+    return role, None
+
+
+class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+    """Attach standard defensive HTTP security headers to all API responses."""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    """Lightweight sliding-window per-IP rate limiter for cost/DoS protection."""
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        limit = 0
+        if path == "/api/chat" and request.method == "POST":
+            limit = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", str(RATE_LIMIT_CHAT_PER_MIN)))
+        elif path == "/api/documents/upload" and request.method == "POST":
+            limit = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", str(RATE_LIMIT_UPLOAD_PER_MIN)))
+
+        if limit > 0:
+            client_ip = request.client.host if request.client else "unknown"
+            bucket = _RATE_BUCKETS[(client_ip, path)]
+            now = time.monotonic()
+            cutoff = now - 60.0
+            while bucket and bucket[0] < cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                return JSONResponse(
+                    {"error": f"Rate limit exceeded ({limit} requests/min). Please retry shortly."},
+                    status_code=429,
+                )
+            bucket.append(now)
+
+        return await call_next(request)
+
+
+def _get_retriever_or_none() -> tuple[RBACRetriever | None, str | None]:
+    if not CHROMA_DIR.exists():
+        return None, "ChromaDB index not initialized yet. Run `ingest.py` after setting GEMINI_API_KEY."
+    try:
+        return RBACRetriever(chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME), None
+    except Exception as exc:
+        return None, f"ChromaDB collection unavailable: {exc}"
+
+
+def _get_index_metadata_summary() -> tuple[int, dict[str, int], dict[str, int]]:
+    """Return (total_chunks, chunks_by_filename, chunks_by_access_level) using metadata only."""
+    retriever, _ = _get_retriever_or_none()
+    if retriever is None:
+        return 0, {}, {}
+    try:
+        meta_resp = retriever.collection.get(include=["metadatas"])
+        metas = meta_resp.get("metadatas") or []
+        by_file: dict[str, int] = {}
+        by_level: dict[str, int] = {}
+        for m in metas:
+            fname = str(m.get("filename", "unknown"))
+            lvl = str(m.get("access_level", "Admin"))
+            by_file[fname] = by_file.get(fname, 0) + 1
+            by_level[lvl] = by_level.get(lvl, 0) + 1
+        return len(metas), by_file, by_level
+    except Exception:
+        return 0, {}, {}
+
+
+def _is_role_allowed(doc_role: str, active_role: str) -> bool:
+    flags = ROLE_FLAGS.get(doc_role.lower(), ROLE_FLAGS["admin"])
+    flag_key = ROLE_TO_FLAG.get(active_role.lower())
+    return bool(flag_key and flags.get(flag_key, False))
+
+
+def _serialize_chunk(c) -> dict:
+    return {
+        "chunk_id": c.chunk_id,
+        "source_id": c.source_id,
+        "filename": c.filename,
+        "file_type": c.file_type,
+        "section": c.section,
+        "access_level": c.access_level,
+        "distance": c.distance,
+        "similarity": c.similarity,
+        "text": c.text,
+    }
+
+
+def _record_audit_entry(entry: dict) -> None:
+    AUDIT_LOG.appendleft(entry)
+
+
+async def health(request: Request) -> JSONResponse:
+    total, _, by_level = _get_index_metadata_summary()
+    return JSONResponse(
+        {
+            "status": "ok",
+            "api_key_configured": _api_key_configured(),
+            "chroma_indexed": total > 0,
+            "total_chunks": total,
+            "chunks_by_level": by_level,
+            "llm_model": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip(),
+            "embedding_model": os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_EMBED_MODEL).strip(),
+            "max_distance": DEFAULT_MAX_DISTANCE,
+            "langsmith_tracing": os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
+            "demo_mode": _demo_mode_enabled(),
+            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+            "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
+        }
+    )
+
+
+async def get_roles(request: Request) -> JSONResponse:
+    total, _, by_level = _get_index_metadata_summary()
+    roles_payload = []
+    for role_key in VALID_ROLES:
+        profile = dict(ROLE_PROFILES[role_key])
+        permitted = sum(
+            count for lvl, count in by_level.items() if _is_role_allowed(lvl.lower(), role_key)
+        )
+        profile["permitted_chunks"] = permitted
+        profile["total_chunks"] = total
+        roles_payload.append(profile)
+    return JSONResponse({"roles": roles_payload})
+
+
+async def list_documents(request: Request) -> JSONResponse:
+    active_role, err_resp = _resolve_request_role(request.query_params.get("role"))
+    if err_resp is not None or active_role is None:
+        return err_resp
+
+    _, chunks_by_file, _ = _get_index_metadata_summary()
+    docs = []
+    if DATA_DIR.exists():
+        for path in sorted(DATA_DIR.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            doc_role = infer_access_role(path)
+            chunk_count = chunks_by_file.get(path.name, 0)
+            accessible = _is_role_allowed(doc_role, active_role)
+            stat = path.stat()
+            docs.append(
+                {
+                    "filename": path.name,
+                    "file_type": path.suffix.lower().lstrip(".").upper(),
+                    "size_bytes": stat.st_size,
+                    "size_kb": round(stat.st_size / 1024, 1),
+                    "access_role": doc_role,
+                    "access_level": ROLE_PROFILES[doc_role]["label"],
+                    "clearance": ROLE_PROFILES[doc_role]["clearance"],
+                    "status": "Indexed" if chunk_count > 0 else "Pending Index",
+                    "chunk_count": chunk_count,
+                    "accessible": accessible,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
+
+    accessible_count = sum(1 for d in docs if d["accessible"])
+    return JSONResponse(
+        {
+            "role": active_role,
+            "total_documents": len(docs),
+            "accessible_count": accessible_count,
+            "restricted_count": len(docs) - accessible_count,
+            "documents": docs,
+        }
+    )
+
+
+async def upload_document(request: Request) -> JSONResponse:
+    if not _api_key_configured():
+        return JSONResponse(
+            {
+                "error": (
+                    "GEMINI_API_KEY is not configured. Copy .env.example to .env, "
+                    "add your Gemini API key, and restart the backend to index uploaded files."
+                )
+            },
+            status_code=503,
+        )
+
+    form = await request.form()
+    upload = form.get("file")
+    access_role = str(form.get("role") or "employee").strip().lower()
+
+    if upload is None or not hasattr(upload, "filename"):
+        return JSONResponse({"error": "No file provided in multipart upload."}, status_code=400)
+    if access_role not in ROLE_FLAGS:
+        return JSONResponse(
+            {"error": f"Invalid access role '{access_role}'. Must be one of: {', '.join(ROLE_FLAGS)}"},
+            status_code=400,
+        )
+    if not _demo_mode_enabled() and access_role != "employee":
+        return JSONResponse(
+            {"error": "Elevated upload role tagging requires authentication when DEMO_MODE=false."},
+            status_code=403,
+        )
+
+    # Read up to MAX_UPLOAD_BYTES + 1 to avoid unbounded memory exhaustion.
+    content = await upload.read(MAX_UPLOAD_BYTES + 1)
+    is_valid, err_reason = validate_upload_bytes(upload.filename, content)
+    if not is_valid:
+        status_code = 413 if "maximum allowed size" in err_reason.lower() else 400
+        return JSONResponse({"error": err_reason}, status_code=status_code)
+
+    dest = save_uploaded_file_safely(
+        original_name=upload.filename,
+        content=content,
+        access_role=access_role,
+        data_dir=DATA_DIR,
+    )
+    final_name = dest.name
+
+    try:
+        n_chunks = ingest_file(
+            file_path=dest,
+            access_role=access_role,
+            chroma_dir=CHROMA_DIR,
+            collection_name=COLLECTION_NAME,
+        )
+    except Exception:
+        logger.exception("Ingestion failed for uploaded file %s", final_name)
+        return JSONResponse({"error": "Document ingestion failed due to an internal error."}, status_code=500)
+
+    return JSONResponse(
+        {
+            "filename": final_name,
+            "access_role": access_role,
+            "access_level": ROLE_PROFILES[access_role]["label"],
+            "chunk_count": n_chunks,
+            "status": "Indexed",
+            "size_kb": round(len(content) / 1024, 1),
+        }
+    )
+
+
+async def chat(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except Exception:
+        return JSONResponse({"error": "Invalid JSON payload."}, status_code=400)
+
+    query = str(body.get("query") or "").strip()
+    role, err_resp = _resolve_request_role(str(body.get("role") or "employee"))
+    if err_resp is not None or role is None:
+        return err_resp
+
+    raw_top_k = body.get("top_k", DEFAULT_TOP_K)
+    try:
+        top_k = max(1, min(int(raw_top_k), 10))
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "Invalid 'top_k' parameter; must be an integer."}, status_code=400)
+
+    use_llm_guardrail = bool(body.get("use_llm_guardrail", True))
+    redact_emails = bool(body.get("redact_emails", False))
+
+    t_start = time.perf_counter()
+    timestamp = datetime.now(timezone.utc).isoformat()
+    role_flag = ROLE_TO_FLAG[role]
+    rbac_filter = {role_flag: True}
+
+    # Compute metadata-only RBAC pool breakdown (NEVER exposes unauthorized chunk text).
+    total_chunks, _, by_level = _get_index_metadata_summary()
+    permitted_pool = sum(
+        cnt for lvl, cnt in by_level.items() if _is_role_allowed(lvl.lower(), role)
+    )
+    filtered_by_tier = {
+        lvl: cnt for lvl, cnt in by_level.items() if not _is_role_allowed(lvl.lower(), role)
+    }
+    filtered_out_pool = sum(filtered_by_tier.values())
+
+    # Stage 1: Input guardrail (always executes first, even offline!).
+    t_g = time.perf_counter()
+    in_guard = check_input(
+        query=query,
+        user_role=role,
+        use_llm=use_llm_guardrail and _api_key_configured(),
+    )
+    guardrail_ms = round((time.perf_counter() - t_g) * 1000, 1)
+
+    if not in_guard.allowed:
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        payload = {
+            "status": "GUARDRAIL BLOCKED",
+            "answer": f"Request blocked by security guardrail: {in_guard.reason}",
+            "role": role,
+            "query": query,
+            "timestamp": timestamp,
+            "retrieved_chunks": [],
+            "verified_sources": [],
+            "valid_citations": [],
+            "invalid_citations": [],
+            "citation_warning": None,
+            "required_clearance": None,
+            "input_guardrail": {
+                "allowed": False,
+                "reason": in_guard.reason,
+                "triggered_by": in_guard.triggered_by,
+                "matched_rule": in_guard.matched_rule,
+                "classifier_note": in_guard.classifier_note,
+            },
+            "output_guardrail": None,
+            "audit": {
+                "rbac_filter": rbac_filter,
+                "total_chunks": total_chunks,
+                "permitted_pool": permitted_pool,
+                "filtered_out_pool": filtered_out_pool,
+                "filtered_by_tier": filtered_by_tier,
+                "stages": [
+                    {"name": "Input Guardrail", "status": "blocked", "latency_ms": guardrail_ms, "detail": in_guard.matched_rule or "blocked"},
+                    {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Skipped after guardrail block"},
+                    {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
+                    {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+                    {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+                ],
+                "total_latency_ms": total_ms,
+            },
+        }
+        _record_audit_entry({
+            "timestamp": timestamp,
+            "role": role,
+            "status": payload["status"],
+            "query": query[:90],
+            "latency_ms": total_ms,
+            "retrieved_count": 0,
+            "filtered_out_count": filtered_out_pool,
+            "redaction_count": 0,
+            "triggered_rule": in_guard.matched_rule,
+        })
+        return JSONResponse(payload)
+
+    # Check live backend readiness before calling Gemini embeddings/generation.
+    if not _api_key_configured():
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        return JSONResponse(
+            {
+                "status": "SETUP REQUIRED",
+                "answer": (
+                    "**Gemini API key not configured.**\n\n"
+                    "Input guardrails passed, and RBAC metadata filtering is active—add `GEMINI_API_KEY` "
+                    "to `.env` and run ingestion to enable live vector search and Gemini answers:\n\n"
+                    "```powershell\n"
+                    "Copy-Item .env.example .env\n"
+                    "# Set GEMINI_API_KEY in .env\n"
+                    ".\\venv\\Scripts\\python.exe ingest.py\n"
+                    "```"
+                ),
+                "role": role,
+                "query": query,
+                "timestamp": timestamp,
+                "retrieved_chunks": [],
+                "verified_sources": [],
+                "valid_citations": [],
+                "invalid_citations": [],
+                "citation_warning": None,
+                "required_clearance": None,
+                "input_guardrail": {
+                    "allowed": True,
+                    "reason": in_guard.reason,
+                    "triggered_by": in_guard.triggered_by,
+                    "matched_rule": in_guard.matched_rule,
+                    "classifier_note": "GEMINI_API_KEY unset; regex layer passed.",
+                },
+                "output_guardrail": None,
+                "audit": {
+                    "rbac_filter": rbac_filter,
+                    "total_chunks": total_chunks,
+                    "permitted_pool": permitted_pool,
+                    "filtered_out_pool": filtered_out_pool,
+                    "filtered_by_tier": filtered_by_tier,
+                    "stages": [
+                        {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Regex passed"},
+                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "GEMINI_API_KEY required"},
+                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "GEMINI_API_KEY required"},
+                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
+                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
+                    ],
+                    "total_latency_ms": total_ms,
+                },
+            }
+        )
+
+    retriever, idx_err = _get_retriever_or_none()
+    if retriever is None:
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        return JSONResponse(
+            {
+                "status": "SETUP REQUIRED",
+                "answer": (
+                    f"**Vector store not initialized.** {idx_err}\n\n"
+                    "Run ingestion in PowerShell:\n\n"
+                    "```powershell\n"
+                    ".\\venv\\Scripts\\python.exe ingest.py\n"
+                    "```"
+                ),
+                "role": role,
+                "query": query,
+                "timestamp": timestamp,
+                "retrieved_chunks": [],
+                "verified_sources": [],
+                "valid_citations": [],
+                "invalid_citations": [],
+                "citation_warning": None,
+                "required_clearance": None,
+                "input_guardrail": {
+                    "allowed": True,
+                    "reason": in_guard.reason,
+                    "triggered_by": in_guard.triggered_by,
+                    "matched_rule": None,
+                    "classifier_note": in_guard.classifier_note,
+                },
+                "output_guardrail": None,
+                "audit": {
+                    "rbac_filter": rbac_filter,
+                    "total_chunks": total_chunks,
+                    "permitted_pool": permitted_pool,
+                    "filtered_out_pool": filtered_out_pool,
+                    "filtered_by_tier": filtered_by_tier,
+                    "stages": [
+                        {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Allowed"},
+                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Run ingest.py first"},
+                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
+                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
+                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
+                    ],
+                    "total_latency_ms": total_ms,
+                },
+            }
+        )
+
+    # Stage 2: RBAC-filtered ChromaDB vector retrieval.
+    t_r = time.perf_counter()
+    try:
+        chunks = retriever.retrieve(query=query, role=role, top_k=top_k)
+    except Exception:
+        logger.exception("Vector retrieval failed for role=%s", role)
+        return JSONResponse({"error": "Retrieval failed due to an internal error."}, status_code=500)
+    retrieval_ms = round((time.perf_counter() - t_r) * 1000, 1)
+
+    if not chunks:
+        # Hint which clearance tier is commonly associated without revealing any chunk content.
+        lower_q = query.lower()
+        required_clearance = None
+        if any(k in lower_q for k in ("bonus", "ebitda", "revenue", "wire", "treasury", "payroll", "budget")):
+            if not _is_role_allowed("finance", role):
+                required_clearance = "Finance or Admin"
+        elif any(k in lower_q for k in ("salary", "ssn", "compensation", "pip", "review", "directory")):
+            if not _is_role_allowed("hr", role):
+                required_clearance = "HR or Admin"
+
+        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        answer_text = (
+            f"Access restricted or no permitted documents available for role **{ROLE_PROFILES[role]['label']}**."
+            + (
+                f" This topic may require **{required_clearance}** clearance."
+                if required_clearance
+                else ""
+            )
+        )
+        payload = {
+            "status": "NO PERMITTED DATA",
+            "answer": answer_text,
+            "role": role,
+            "query": query,
+            "timestamp": timestamp,
+            "retrieved_chunks": [],
+            "verified_sources": [],
+            "valid_citations": [],
+            "invalid_citations": [],
+            "citation_warning": None,
+            "required_clearance": required_clearance,
+            "input_guardrail": {
+                "allowed": True,
+                "reason": in_guard.reason,
+                "triggered_by": in_guard.triggered_by,
+                "matched_rule": None,
+                "classifier_note": in_guard.classifier_note,
+            },
+            "output_guardrail": None,
+            "audit": {
+                "rbac_filter": rbac_filter,
+                "total_chunks": total_chunks,
+                "permitted_pool": permitted_pool,
+                "filtered_out_pool": filtered_out_pool,
+                "filtered_by_tier": filtered_by_tier,
+                "stages": [
+                    {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Allowed"},
+                    {"name": "RBAC Vector Search", "status": "blocked", "latency_ms": retrieval_ms, "detail": f"0 matches in {permitted_pool} permitted chunks"},
+                    {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
+                    {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+                    {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+                ],
+                "total_latency_ms": total_ms,
+            },
+        }
+        _record_audit_entry({
+            "timestamp": timestamp,
+            "role": role,
+            "status": payload["status"],
+            "query": query[:90],
+            "latency_ms": total_ms,
+            "retrieved_count": 0,
+            "filtered_out_count": filtered_out_pool,
+            "redaction_count": 0,
+            "triggered_rule": required_clearance,
+        })
+        return JSONResponse(payload)
+
+    # Stage 3: Grounded Gemini generation.
+    t_l = time.perf_counter()
+    try:
+        context_block = format_context_block(chunks)
+        user_prompt = _build_user_prompt(query=query, role=role, context_block=context_block)
+        raw_answer = gemini_generate(SYSTEM_INSTRUCTION, user_prompt)
+    except Exception:
+        logger.exception("LLM generation failed for role=%s", role)
+        return JSONResponse({"error": "Answer generation failed due to an internal error."}, status_code=500)
+    llm_ms = round((time.perf_counter() - t_l) * 1000, 1)
+
+    # Stage 4: Regex citation verification.
+    t_c = time.perf_counter()
+    cit = verify_citations(raw_answer, chunks)
+    cit_ms = round((time.perf_counter() - t_c) * 1000, 1)
+
+    # Stage 5: Output PII / secret redaction.
+    t_o = time.perf_counter()
+    out_guard = redact_output(cit.cleaned_answer, redact_emails=redact_emails)
+    out_ms = round((time.perf_counter() - t_o) * 1000, 1)
+
+    total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+    redactions_payload = [{"category": e.category, "count": e.count} for e in out_guard.redactions]
+
+    payload = {
+        "status": "ALLOWED",
+        "answer": out_guard.sanitized_text,
+        "role": role,
+        "query": query,
+        "timestamp": timestamp,
+        "retrieved_chunks": [_serialize_chunk(c) for c in chunks],
+        "verified_sources": [_serialize_chunk(c) for c in cit.verified_sources],
+        "valid_citations": cit.valid_citations,
+        "invalid_citations": cit.invalid_citations,
+        "citation_warning": cit.warning,
+        "required_clearance": None,
+        "input_guardrail": {
+            "allowed": True,
+            "reason": in_guard.reason,
+            "triggered_by": in_guard.triggered_by,
+            "matched_rule": None,
+            "classifier_note": in_guard.classifier_note,
+        },
+        "output_guardrail": {
+            "was_redacted": out_guard.was_redacted,
+            "total_redactions": out_guard.total_redactions,
+            "redactions": redactions_payload,
+        },
+        "audit": {
+            "rbac_filter": rbac_filter,
+            "total_chunks": total_chunks,
+            "permitted_pool": permitted_pool,
+            "filtered_out_pool": filtered_out_pool,
+            "filtered_by_tier": filtered_by_tier,
+            "stages": [
+                {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": in_guard.classifier_note or "Passed"},
+                {"name": "RBAC Vector Search", "status": "passed", "latency_ms": retrieval_ms, "detail": f"{len(chunks)} retrieved / {filtered_out_pool} filtered"},
+                {"name": "Gemini Synthesis", "status": "passed", "latency_ms": llm_ms, "detail": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)},
+                {"name": "Citation Verifier", "status": "passed" if cit.all_valid else "warn", "latency_ms": cit_ms, "detail": f"{len(cit.valid_citations)} valid, {len(cit.invalid_citations)} stripped"},
+                {"name": "Output Redactor", "status": "warn" if out_guard.was_redacted else "passed", "latency_ms": out_ms, "detail": f"{out_guard.total_redactions} redacted"},
+            ],
+            "total_latency_ms": total_ms,
+        },
+    }
+    _record_audit_entry({
+        "timestamp": timestamp,
+        "role": role,
+        "status": payload["status"],
+        "query": query[:90],
+        "latency_ms": total_ms,
+        "retrieved_count": len(chunks),
+        "filtered_out_count": filtered_out_pool,
+        "redaction_count": out_guard.total_redactions,
+        "triggered_rule": None,
+    })
+    return JSONResponse(payload)
+
+
+async def get_audit(request: Request) -> JSONResponse:
+    active_role, err_resp = _resolve_request_role(request.query_params.get("role"))
+    if err_resp is not None or active_role is None:
+        return err_resp
+    if active_role == "admin":
+        entries = list(AUDIT_LOG)
+    else:
+        entries = [entry for entry in AUDIT_LOG if entry.get("role") == active_role]
+    return JSONResponse({"role": active_role, "entries": entries})
+
+
+routes = [
+    Route("/api/health", health, methods=["GET"]),
+    Route("/api/roles", get_roles, methods=["GET"]),
+    Route("/api/documents", list_documents, methods=["GET"]),
+    Route("/api/documents/upload", upload_document, methods=["POST"]),
+    Route("/api/chat", chat, methods=["POST"]),
+    Route("/api/audit", get_audit, methods=["GET"]),
+]
+
+def _maybe_auto_ingest() -> None:
+    """Optionally index data/ on first startup (useful for ephemeral cloud hosts)."""
+    if os.getenv("AUTO_INGEST", "false").strip().lower() != "true":
+        return
+    if not _api_key_configured():
+        return
+    total, _, _ = _get_index_metadata_summary()
+    if total == 0 and DATA_DIR.exists():
+        logger.info("AUTO_INGEST=true and ChromaDB is empty; indexing %s...", DATA_DIR)
+        from ingest import ingest_directory
+        try:
+            ingest_directory(data_dir=DATA_DIR, chroma_dir=CHROMA_DIR, reset=True)
+        except Exception:
+            logger.exception("Auto-ingest on startup failed.")
+
+
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if o.strip()
+]
+
+middleware = [
+    Middleware(SecurityHeadersMiddleware),
+    Middleware(RateLimitMiddleware),
+    Middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
+    ),
+]
+
+@asynccontextmanager
+async def _lifespan(app: Starlette):
+    _maybe_auto_ingest()
+    yield
+
+
+app = Starlette(routes=routes, middleware=middleware, lifespan=_lifespan)
