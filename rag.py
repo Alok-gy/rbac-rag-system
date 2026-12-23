@@ -103,8 +103,13 @@ def _get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(tok in msg for tok in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"))
+
+
 def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = None) -> str:
-    """Call Google Gemini to synthesize a grounded answer."""
+    """Call Google Gemini to synthesize a grounded answer with transient retry backoff."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise RuntimeError(
@@ -113,15 +118,25 @@ def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = No
 
     chosen_model = (model or os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)).strip()
     client = _get_gemini_client(api_key)
-    resp = client.models.generate_content(
-        model=chosen_model,
-        contents=user_prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_prompt,
-            temperature=0.1,
-        ),
-    )
-    return (resp.text or "").strip()
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(
+                model=chosen_model,
+                contents=user_prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.1,
+                ),
+            )
+            return (resp.text or "").strip()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2 and _is_transient_gemini_error(exc):
+                time.sleep(1.0 * (2 ** attempt))
+                continue
+            raise
+    raise last_exc  # pragma: no cover
 
 
 @traceable(name="rbac_rag_answer", run_type="chain")

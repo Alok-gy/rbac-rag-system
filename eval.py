@@ -24,6 +24,7 @@ import csv
 import json
 import os
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
@@ -32,7 +33,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from rag import DEFAULT_LLM_MODEL, answer_question
+from rag import DEFAULT_LLM_MODEL, _get_gemini_client, _is_transient_gemini_error, answer_question
 from retriever import RBACRetriever
 
 load_dotenv()
@@ -99,7 +100,7 @@ def _llm_judge_scores(
 ) -> dict:
     """Gemini LLM-as-judge fallback for Faithfulness, Answer Relevancy, and Context Precision."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    client = genai.Client(api_key=api_key)
+    client = _get_gemini_client(api_key)
     joined_ctx = "\n---\n".join(contexts) if contexts else "(No context retrieved)"
     prompt = JUDGE_PROMPT.format(
         question=question,
@@ -107,11 +108,23 @@ def _llm_judge_scores(
         context=joined_ctx[:6000],
         answer=answer,
     )
-    resp = client.models.generate_content(
-        model=model,
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=200),
-    )
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            resp = client.models.generate_content(
+                model=model,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.0, max_output_tokens=200),
+            )
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2 and _is_transient_gemini_error(exc):
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+            raise
+    else:
+        raise last_exc  # pragma: no cover
     raw = (resp.text or "").strip()
     # Strip optional code fences if emitted.
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()

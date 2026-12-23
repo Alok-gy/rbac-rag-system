@@ -394,6 +394,18 @@ def _get_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
+@lru_cache(maxsize=128)
+def _embed_query_cached(api_key: str, model: str, text: str) -> tuple[float, ...]:
+    """Cache normalized single-query embeddings in memory to skip repeat API calls."""
+    client = _get_gemini_client(api_key)
+    resp = client.models.embed_content(
+        model=model,
+        contents=[text],
+        config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
+    )
+    return tuple(resp.embeddings[0].values)
+
+
 def gemini_embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
     """Embed a list of texts using Google Gemini embeddings API."""
     if not texts:
@@ -406,6 +418,11 @@ def gemini_embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") 
         )
 
     model = os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_EMBED_MODEL).strip()
+    if task_type == "RETRIEVAL_QUERY" and len(texts) == 1:
+        normalized_q = (texts[0] or "").strip()
+        if normalized_q:
+            return [list(_embed_query_cached(api_key, model, normalized_q))]
+
     client = _get_gemini_client(api_key)
     all_vectors: list[list[float]] = []
 
