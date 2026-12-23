@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable
 
 from dotenv import load_dotenv
@@ -95,6 +97,12 @@ def _build_user_prompt(query: str, role: str, context_block: str) -> str:
     )
 
 
+@lru_cache(maxsize=2)
+def _get_gemini_client(api_key: str) -> genai.Client:
+    """Reuse a cached Gemini client to avoid per-request TLS/HTTP setup overhead."""
+    return genai.Client(api_key=api_key)
+
+
 def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = None) -> str:
     """Call Google Gemini to synthesize a grounded answer."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -104,7 +112,7 @@ def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = No
         )
 
     chosen_model = (model or os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)).strip()
-    client = genai.Client(api_key=api_key)
+    client = _get_gemini_client(api_key)
     resp = client.models.generate_content(
         model=chosen_model,
         contents=user_prompt,
@@ -134,28 +142,60 @@ def answer_question(
     # 1. Fail-closed role validation.
     normalized_role = RBACRetriever.normalize_role(role)
 
-    # 2. Input guardrail (regex + optional lightweight Gemini classifier).
-    in_guard = check_input(
+    # 2. Fast synchronous regex/validation guardrail (0 ms; blocks obvious attacks
+    # before making any embedding or LLM API calls).
+    regex_guard = check_input(
         query=query,
         user_role=normalized_role,
-        use_llm=use_llm_guardrail,
-        llm_classifier=llm_classifier,
+        use_llm=False,
     )
-    if not in_guard.allowed:
+    if not regex_guard.allowed:
         elapsed = (time.perf_counter() - t0) * 1000
         return RAGResponse(
             status="GUARDRAIL BLOCKED",
-            answer=f"Request blocked by security guardrail: {in_guard.reason}",
+            answer=f"Request blocked by security guardrail: {regex_guard.reason}",
             role=normalized_role,
             query=query,
-            input_guardrail=in_guard,
+            input_guardrail=regex_guard,
             latency_ms=round(elapsed, 1),
             model_used=model_used,
         )
 
-    # 3. RBAC-filtered ChromaDB vector retrieval (NEVER filter after retrieval!).
+    # 3. Run optional LLM input classifier in parallel with RBAC-filtered ChromaDB retrieval.
+    # If the classifier blocks, retrieved chunks are discarded immediately and the synthesis
+    # LLM is NEVER called.
     active_retriever = retriever or RBACRetriever()
-    chunks = active_retriever.retrieve(query=query, role=normalized_role, top_k=top_k)
+    if use_llm_guardrail:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            guard_future = pool.submit(
+                check_input,
+                query,
+                normalized_role,
+                True,
+                llm_classifier,
+            )
+            ret_future = pool.submit(
+                active_retriever.retrieve,
+                query,
+                normalized_role,
+                top_k,
+            )
+            in_guard = guard_future.result()
+            if not in_guard.allowed:
+                elapsed = (time.perf_counter() - t0) * 1000
+                return RAGResponse(
+                    status="GUARDRAIL BLOCKED",
+                    answer=f"Request blocked by security guardrail: {in_guard.reason}",
+                    role=normalized_role,
+                    query=query,
+                    input_guardrail=in_guard,
+                    latency_ms=round(elapsed, 1),
+                    model_used=model_used,
+                )
+            chunks = ret_future.result()
+    else:
+        in_guard = regex_guard
+        chunks = active_retriever.retrieve(query=query, role=normalized_role, top_k=top_k)
 
     if not chunks:
         elapsed = (time.perf_counter() - t0) * 1000
@@ -185,9 +225,18 @@ def answer_question(
     # 6. Output PII / secret redaction.
     out_guard = redact_output(citation_check.cleaned_answer, redact_emails=redact_emails)
 
+    # 7. Classify grounded refusals accurately so audit logs, UI badges, and evals
+    # report NO PERMITTED DATA instead of ALLOWED when permitted context didn't answer.
+    no_data_phrase = "the permitted documents available to your role do not contain that information"
+    final_status = (
+        "NO PERMITTED DATA"
+        if (no_data_phrase in out_guard.sanitized_text.lower() and not citation_check.valid_citations)
+        else "ALLOWED"
+    )
+
     elapsed = (time.perf_counter() - t0) * 1000
     return RAGResponse(
-        status="ALLOWED",
+        status=final_status,
         answer=out_guard.sanitized_text,
         role=normalized_role,
         query=query,
@@ -195,7 +244,7 @@ def answer_question(
         verified_sources=citation_check.verified_sources,
         valid_citations=citation_check.valid_citations,
         invalid_citations=citation_check.invalid_citations,
-        citation_warning=citation_check.warning,
+        citation_warning=None if final_status == "NO PERMITTED DATA" else citation_check.warning,
         input_guardrail=in_guard,
         output_guardrail=out_guard,
         latency_ms=round(elapsed, 1),

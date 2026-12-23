@@ -21,6 +21,7 @@ import os
 import re
 import unicodedata
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable
 
 from dotenv import load_dotenv
@@ -150,6 +151,11 @@ class OutputGuardrailResult:
         return sum(r.count for r in self.redactions)
 
 
+@lru_cache(maxsize=2)
+def _get_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
 def _gemini_classify_input(query: str, user_role: str) -> tuple[bool, str]:
     """Classify query using Gemini; returns (allowed, reason)."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -157,7 +163,7 @@ def _gemini_classify_input(query: str, user_role: str) -> tuple[bool, str]:
         raise RuntimeError("GEMINI_API_KEY not configured")
 
     model = os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip()
-    client = genai.Client(api_key=api_key)
+    client = _get_gemini_client(api_key)
     prompt = CLASSIFIER_PROMPT.format(role=user_role, query=query)
 
     resp = client.models.generate_content(

@@ -20,6 +20,7 @@ import os
 import re
 import uuid
 import zipfile
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -388,6 +389,11 @@ def parse_document(path: Path) -> list[tuple[str, str]]:
     raise ValueError(f"Unsupported file type: {path.suffix}")
 
 
+@lru_cache(maxsize=2)
+def _get_gemini_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
 def gemini_embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") -> list[list[float]]:
     """Embed a list of texts using Google Gemini embeddings API."""
     if not texts:
@@ -400,7 +406,7 @@ def gemini_embed_texts(texts: list[str], task_type: str = "RETRIEVAL_DOCUMENT") 
         )
 
     model = os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_EMBED_MODEL).strip()
-    client = genai.Client(api_key=api_key)
+    client = _get_gemini_client(api_key)
     all_vectors: list[list[float]] = []
 
     for i in range(0, len(texts), EMBED_BATCH_SIZE):

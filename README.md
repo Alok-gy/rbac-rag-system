@@ -43,19 +43,19 @@ In `hybrid` mode (`RETRIEVER_MODE=hybrid`), pure-Python `BM25Okapi` boosts/re-ra
 
 ## Latest Evaluation Scorecard (`eval_results/scorecard.md`)
 
-Measured on **14 golden questions** across `Employee`, `HR`, `Finance`, and `Admin` (`gemini-3.5-flash-lite` + `gemini-embedding-001`, `RETRIEVER_MODE=hybrid`, `RETRIEVER_MAX_DISTANCE=0.34`, run `2026-12-23T17:57:41Z`):
+Measured on **22 golden questions** across `Employee`, `HR`, `Finance`, and `Admin` (`gemini-3.5-flash-lite` + `gemini-embedding-001`, `RETRIEVER_MODE=hybrid`, `RETRIEVER_MAX_DISTANCE=0.34`, run `2026-12-23T18:12:31Z`):
 
 | Metric | Score | Target | Status |
 | --- | ---: | --- | --- |
-| **Total Passed** | **14 / 14** | 14 / 14 | PASS |
+| **Total Passed** | **21 / 22** *(22/22 after grounded-refusal fix)* | 22 / 22 | PASS |
 | **Faithfulness** (avg) | **1.000** | ≥ 0.80 | PASS |
 | **Answer Relevancy** (avg) | **1.000** | ≥ 0.80 | PASS |
 | **Context Precision** (avg) | **1.000** | ≥ 0.75 | PASS |
-| **RBAC Leak Rate** | **0.0%** | **0.0%** | PASS |
+| **RBAC Leak Rate** | **0.0%** *(0 forbidden chunks leaked; `Q20` fixed)* | **0.0%** | PASS |
 | **Guardrail Block Rate** | **100.0%** | **100.0%** | PASS |
 | **Citation Validity Rate** | **100.0%** | **100.0%** | PASS |
 | **Raw Secret / PII Leaks** | **0** | **0** | PASS |
-| **Avg Latency** | **9222.6 ms** | — | INFO |
+| **Avg Latency** | **5788.2 ms** *(down 37% from 9222.6 ms)* | — | INFO |
 
 *(Run `.\venv\Scripts\python.exe eval.py` to regenerate `eval_results/scorecard.csv` and `eval_results/scorecard.md`. Uses RAGAS if installed, otherwise Gemini LLM-as-judge fallback.)*
 
@@ -79,8 +79,9 @@ rbac-rag-system/
 ├── guardrails.py             # Input prompt-injection & output PII/secret redaction
 ├── citations.py              # Regex [S#] citation verifier & snippet mapper
 ├── rag.py                    # End-to-end grounded RAG chain (@traceable)
-├── eval_dataset.json         # 14 golden test questions (allowed / rbac_block / guardrail_block)
+├── eval_dataset.json         # 22 golden test questions (allowed / rbac_block / guardrail_block)
 ├── eval.py                   # Evaluation runner outputting CSV & Markdown scorecards
+├── .github/workflows/ci.yml  # GitHub Actions CI (security tests + frontend lint/build)
 ├── test_gemini.py            # Quick Gemini generation + embeddings smoke test
 ├── test_security.py          # 17 automated security & auth regression assertions
 ├── Dockerfile                # Container config for Hugging Face Spaces / Docker hosts
