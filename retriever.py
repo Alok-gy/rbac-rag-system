@@ -264,20 +264,28 @@ class RBACRetriever:
         pool_by_id = {cid: (doc, meta) for cid, doc, meta in safe_pool}
 
         query_tokens = tokenize(cleaned_query)
-        has_exact_code = any(_CODE_TOKEN_RE.match(t) for t in query_tokens)
+        code_tokens = {t for t in query_tokens if _CODE_TOKEN_RE.match(t)}
+        has_exact_code = bool(code_tokens)
         bm25_scores_list = _bm25_rank(query_tokens, [doc for _, doc, _ in safe_pool])
         bm25_score_map: dict[str, float] = {
             cid: score for (cid, _, _), score in zip(safe_pool, bm25_scores_list)
         }
 
-        # Require a meaningful BM25 hit (prevents generic single words from leaking noise).
-        # Exact ID codes (e.g., EMP-1004) always qualify when matched (>0).
-        min_bm25 = 0.01 if has_exact_code else 1.8
-        bm25_qualified = [
-            (cid, score)
-            for cid, score in bm25_score_map.items()
-            if score >= min_bm25
-        ]
+        # BM25 boosts/re-ranks chunks that passed the semantic distance threshold.
+        # BM25-only chunks outside `max_distance` are admitted ONLY when they match
+        # an exact identifier code from the query (e.g., EMP-1004), preventing
+        # generic word overlap on restricted queries from causing false positives.
+        bm25_qualified: list[tuple[str, float]] = []
+        for cid, score in bm25_score_map.items():
+            if cid in vec_hits:
+                if score >= 0.5:
+                    bm25_qualified.append((cid, score))
+            elif has_exact_code and score > 0:
+                doc_text, _ = pool_by_id[cid]
+                if code_tokens & set(tokenize(doc_text)):
+                    bm25_qualified.append((cid, score))
+            elif threshold is None and score >= 1.8:
+                bm25_qualified.append((cid, score))
         bm25_qualified.sort(key=lambda pair: pair[1], reverse=True)
         bm25_rank_map = {
             cid: rank for rank, (cid, _) in enumerate(bm25_qualified[:fetch_n], start=1)

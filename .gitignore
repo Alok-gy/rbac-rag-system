@@ -19,6 +19,7 @@ auth.db-wal
 audit.db
 audit.db-journal
 audit.db-wal
+data/.rbac_manifest.json
 eval_results/
 *.log
 
