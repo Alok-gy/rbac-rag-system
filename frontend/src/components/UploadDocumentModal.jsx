@@ -47,9 +47,16 @@ export default function UploadDocumentModal({
     setFeedback(null)
     try {
       const res = await uploadDocument(selectedFile, uploadRole)
+      const isPending = res.approval_status === 'pending'
+      const scanWarn =
+        res.scan_findings?.length > 0
+          ? ` Flagged by scanner (${res.scan_risk}): ${res.scan_findings.join(', ')}.`
+          : ''
       setFeedback({
-        type: 'success',
-        message: `Uploaded & indexed ${res.filename} (${res.chunk_count} chunks) as ${res.access_level}.`,
+        type: isPending ? 'warning' : 'success',
+        message: isPending
+          ? `Submitted ${res.filename} (${res.access_level}) — Pending Admin Approval. It stays unsearchable until approved.${scanWarn}`
+          : `Uploaded & indexed ${res.filename} (${res.chunk_count} chunks) as ${res.access_level}.`,
       })
       setSelectedFile(null)
       if (fileInputRef.current) fileInputRef.current.value = ''
@@ -91,7 +98,8 @@ export default function UploadDocumentModal({
               {' '}or <span className="font-medium text-zinc-200">{activeRole.toUpperCase()}</span>
             </>
           ) : null}
-          . For security, the full document repository is only visible to Admins.
+          . All non-admin uploads are scanned for hidden instructions and stay{' '}
+          <span className="font-medium text-amber-300">unsearchable until an Admin approves them</span>.
         </p>
 
         <div
@@ -168,7 +176,9 @@ export default function UploadDocumentModal({
               className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[11px] ${
                 feedback.type === 'success'
                   ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
-                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+                  : feedback.type === 'warning'
+                    ? 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+                    : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
               }`}
             >
               {feedback.type === 'success' ? (

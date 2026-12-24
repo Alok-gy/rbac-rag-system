@@ -195,6 +195,16 @@ export async function deleteDocument(filename) {
   return parseJsonOrThrow(res)
 }
 
+export async function reviewDocumentApproval(filename, action) {
+  const res = await fetch(`${API_BASE}/documents/manage/approve`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ filename, action }),
+  })
+  return parseJsonOrThrow(res)
+}
+
 export async function fetchAuditLog(limit = 100) {
   const res = await fetch(`${API_BASE}/audit?limit=${encodeURIComponent(limit)}`, {
     credentials: 'include',

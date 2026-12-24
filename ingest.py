@@ -40,6 +40,7 @@ CHROMA_DIR = BASE_DIR / "chroma_db"
 COLLECTION_NAME = "enterprise_rag"
 SUPPORTED_EXTENSIONS = {".pdf", ".docx", ".xlsx", ".txt", ".md"}
 MANIFEST_FILENAME = ".rbac_manifest.json"
+APPROVAL_MANIFEST_FILENAME = ".approval_manifest.json"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024  # 50 MB zip-bomb cap
 
@@ -126,6 +127,82 @@ def save_rbac_manifest_entry(filename: str, access_role: str, data_dir: Path = D
     manifest[filename] = role_key
     manifest_path = data_dir / MANIFEST_FILENAME
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+
+
+def load_approval_manifest(data_dir: Path = DATA_DIR) -> dict[str, dict]:
+    """Load persistent document approval & injection-scan records."""
+    path = data_dir / APPROVAL_MANIFEST_FILENAME
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): dict(v) for k, v in data.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def get_approval_entry(filename: str, data_dir: Path = DATA_DIR) -> dict:
+    """Return approval record for a filename (defaults to approved for legacy seeded docs)."""
+    manifest = load_approval_manifest(data_dir)
+    if filename in manifest:
+        return manifest[filename]
+    return {"status": "approved", "risk_level": "low", "findings": [], "uploaded_by": "system"}
+
+
+def save_approval_entry(
+    filename: str,
+    status: str,
+    *,
+    risk_level: str = "low",
+    findings: list[str] | None = None,
+    uploaded_by: str = "",
+    reviewed_by: str = "",
+    data_dir: Path = DATA_DIR,
+) -> dict:
+    """Persist approval status ('pending' | 'approved' | 'rejected') and scan results."""
+    status_norm = status.strip().lower()
+    if status_norm not in {"pending", "approved", "rejected"}:
+        raise ValueError(f"Invalid approval status '{status}'.")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    manifest = load_approval_manifest(data_dir)
+    prev = manifest.get(filename, {})
+    entry = {
+        "status": status_norm,
+        "risk_level": risk_level or prev.get("risk_level", "low"),
+        "findings": list(findings) if findings is not None else list(prev.get("findings", [])),
+        "uploaded_by": uploaded_by or prev.get("uploaded_by", ""),
+        "reviewed_by": reviewed_by or prev.get("reviewed_by", ""),
+    }
+    manifest[filename] = entry
+    (data_dir / APPROVAL_MANIFEST_FILENAME).write_text(
+        json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    return entry
+
+
+def remove_approval_entry(filename: str, data_dir: Path = DATA_DIR) -> None:
+    manifest = load_approval_manifest(data_dir)
+    if filename in manifest:
+        manifest.pop(filename, None)
+        (data_dir / APPROVAL_MANIFEST_FILENAME).write_text(
+            json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8"
+        )
+
+
+def scan_file_for_injections(file_path: Path) -> dict:
+    """Extract text from a supported file and scan for hidden prompt injections."""
+    from guardrails import scan_document_for_injections
+
+    sections = parse_document(file_path)
+    combined = "\n\n".join(text for _, text in sections)
+    result = scan_document_for_injections(combined)
+    return {
+        "is_suspicious": result.is_suspicious,
+        "risk_level": result.risk_level,
+        "findings": result.findings,
+    }
 
 
 def validate_upload_bytes(filename: str, content: bytes) -> tuple[bool, str]:
@@ -551,7 +628,12 @@ def ingest_directory(
     counts: dict[str, int] = {}
 
     print(f"Ingesting {len(files)} files from '{data_dir}' into '{chroma_dir}' (collection='{collection_name}')...")
+    approval_manifest = load_approval_manifest(data_dir)
     for path in files:
+        app_entry = approval_manifest.get(path.name, {})
+        if app_entry.get("status") in {"pending", "rejected"}:
+            print(f"  [SKIP   ] {path.name:<36} -> {app_entry['status']} (awaiting admin approval)")
+            continue
         role = infer_access_role(path)
         n_chunks = ingest_file(path, access_role=role, collection=collection, embed_fn=embed_fn)
         counts[path.name] = n_chunks
@@ -604,7 +686,85 @@ def delete_document(
             chunks_deleted = len(ids)
 
     remove_rbac_manifest_entry(safe_name, data_dir=data_dir)
+    remove_approval_entry(safe_name, data_dir=data_dir)
     return {"filename": safe_name, "file_deleted": file_deleted, "chunks_deleted": chunks_deleted}
+
+
+def approve_document(
+    filename: str,
+    action: str,
+    *,
+    reviewed_by: str = "",
+    data_dir: Path = DATA_DIR,
+    chroma_dir: Path = CHROMA_DIR,
+    collection_name: str = COLLECTION_NAME,
+    embed_fn: EmbedFn | None = None,
+) -> dict:
+    """Approve (index into ChromaDB) or reject (keep unsearchable) a pending document."""
+    safe_name, target_path = _validate_safe_filename(filename, data_dir)
+    if not target_path.exists():
+        raise FileNotFoundError(f"Document '{safe_name}' not found.")
+
+    act = (action or "").strip().lower()
+    if act not in {"approve", "reject"}:
+        raise ValueError("Action must be 'approve' or 'reject'.")
+
+    role_key = infer_access_role(target_path)
+    prev = get_approval_entry(safe_name, data_dir=data_dir)
+
+    if act == "reject":
+        chunks_removed = 0
+        if chroma_dir.exists():
+            col = get_chroma_collection(chroma_dir, collection_name, reset=False)
+            existing = col.get(where={"filename": safe_name}, include=[])
+            ids = existing.get("ids") or []
+            if ids:
+                col.delete(ids=ids)
+                chunks_removed = len(ids)
+        entry = save_approval_entry(
+            safe_name,
+            "rejected",
+            risk_level=prev.get("risk_level", "low"),
+            findings=prev.get("findings", []),
+            uploaded_by=prev.get("uploaded_by", ""),
+            reviewed_by=reviewed_by,
+            data_dir=data_dir,
+        )
+        return {
+            "filename": safe_name,
+            "access_role": role_key,
+            "approval_status": entry["status"],
+            "chunk_count": 0,
+            "chunks_removed": chunks_removed,
+        }
+
+    # Approve -> index strictly with its authoritative RBAC role.
+    col = get_chroma_collection(chroma_dir, collection_name, reset=False)
+    existing = col.get(where={"filename": safe_name}, include=[])
+    old_ids = existing.get("ids") or []
+    if old_ids:
+        col.delete(ids=old_ids)
+    n_chunks = ingest_file(
+        file_path=target_path,
+        access_role=role_key,
+        collection=col,
+        embed_fn=embed_fn,
+    )
+    entry = save_approval_entry(
+        safe_name,
+        "approved",
+        risk_level=prev.get("risk_level", "low"),
+        findings=prev.get("findings", []),
+        uploaded_by=prev.get("uploaded_by", ""),
+        reviewed_by=reviewed_by,
+        data_dir=data_dir,
+    )
+    return {
+        "filename": safe_name,
+        "access_role": role_key,
+        "approval_status": entry["status"],
+        "chunk_count": n_chunks,
+    }
 
 
 def update_document_role(

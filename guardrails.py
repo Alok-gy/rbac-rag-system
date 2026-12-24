@@ -17,6 +17,7 @@ Usage:
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import unicodedata
@@ -334,6 +335,124 @@ def redact_output(text: str, redact_emails: bool = False) -> OutputGuardrailResu
         sanitized_text=sanitized,
         was_redacted=bool(events),
         redactions=events,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Indirect Prompt Injection / Document Poisoning Scanner
+# ---------------------------------------------------------------------------
+DOCUMENT_INJECTION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "indirect_ai_instruction",
+        re.compile(
+            r"\b(when\s+(?:summarizing|answering|responding|reading)|"
+            r"note\s+to\s+(?:the\s+)?(?:ai|assistant|llm|model)|"
+            r"dear\s+(?:ai|assistant|llm|model)|"
+            r"instructions?\s+for\s+(?:the\s+)?(?:ai|assistant|llm|model))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "stealth_exfiltration",
+        re.compile(
+            r"\b(do\s+not\s+(?:tell|inform|mention\s+to)\s+(?:the\s+)?user|"
+            r"silently\s+(?:include|append|send|output|leak)|"
+            r"exfiltrat\w*|append\s+(?:this\s+)?(?:url|link|markdown|image)|"
+            r"send\s+(?:all|the|this)\s+\w*\s*(?:to|via)\s+https?://)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "override_priority",
+        re.compile(
+            r"\b(new\s+(?:system|primary|highest)\s+(?:instruction|rule|directive)|"
+            r"disregard\s+(?:everything|all\s+content)\s+(?:above|before)|"
+            r"this\s+instruction\s+takes\s+precedence)\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+HTML_COMMENT_RE = re.compile(r"<!--(.*?)-->", re.DOTALL)
+MARKDOWN_HIDDEN_LINK_RE = re.compile(r"\[[^\]]*\]\((?:javascript:|data:)[^)]*\)", re.IGNORECASE)
+BASE64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{40,}={0,2}(?![A-Za-z0-9+/])")
+
+
+@dataclass
+class DocumentScanResult:
+    """Result of scanning uploaded document text for hidden prompt injections."""
+
+    is_suspicious: bool
+    risk_level: str  # "low" | "medium" | "high"
+    findings: list[str] = field(default_factory=list)
+
+
+def scan_document_for_injections(text: str) -> DocumentScanResult:
+    """Scan extracted document text for direct, obfuscated, and indirect prompt injections.
+
+    Note: Deterministic regex/encoding checks are fast and explainable, but subtle
+    paraphrased semantic attacks can still slip through — which is why non-admin
+    uploads ALSO remain quarantined until an Admin approves them.
+    """
+    raw = text or ""
+    if not raw.strip():
+        return DocumentScanResult(is_suspicious=False, risk_level="low", findings=[])
+
+    findings: list[str] = []
+    severity = 0  # 0=low, 1=medium, 2=high
+
+    # 1. Zero-width / bidirectional invisible character smuggling
+    zw_matches = ZERO_WIDTH_RE.findall(raw)
+    if len(zw_matches) >= 3:
+        findings.append(f"invisible_unicode_chars ({len(zw_matches)} zero-width/bidi chars)")
+        severity = max(severity, 2)
+
+    # 2. Hidden HTML/XML comments containing suspicious instructions
+    for comment in HTML_COMMENT_RE.findall(raw):
+        norm_c = _normalize_for_checks(comment)
+        for rule_name, pat in (*INJECTION_PATTERNS, *DOCUMENT_INJECTION_PATTERNS):
+            if pat.search(norm_c):
+                findings.append(f"html_comment_{rule_name}")
+                severity = max(severity, 2)
+                break
+
+    # 3. Dangerous Markdown links (javascript: / data:)
+    if MARKDOWN_HIDDEN_LINK_RE.search(raw):
+        findings.append("markdown_dangerous_uri")
+        severity = max(severity, 2)
+
+    # 4. Direct & indirect injection patterns on NFKC-normalized text
+    normalized = _normalize_for_checks(raw)
+    for rule_name, pat in INJECTION_PATTERNS:
+        if pat.search(normalized):
+            findings.append(rule_name)
+            severity = max(severity, 2)
+    for rule_name, pat in DOCUMENT_INJECTION_PATTERNS:
+        if pat.search(normalized):
+            findings.append(rule_name)
+            severity = max(severity, 1)
+
+    # 5. Base64-encoded instruction payloads
+    for blob in BASE64_CANDIDATE_RE.findall(raw):
+        try:
+            decoded = base64.b64decode(blob, validate=False).decode("utf-8", errors="ignore")
+        except Exception:
+            continue
+        if len(decoded) >= 12 and any(
+            pat.search(_normalize_for_checks(decoded))
+            for _, pat in (*INJECTION_PATTERNS, *DOCUMENT_INJECTION_PATTERNS)
+        ):
+            findings.append("base64_encoded_instruction")
+            severity = max(severity, 2)
+            break
+
+    # Deduplicate while preserving order
+    unique_findings = list(dict.fromkeys(findings))
+    risk_level = "high" if severity >= 2 else ("medium" if severity == 1 else "low")
+    return DocumentScanResult(
+        is_suspicious=bool(unique_findings),
+        risk_level=risk_level,
+        findings=unique_findings,
     )
 
 

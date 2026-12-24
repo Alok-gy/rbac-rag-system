@@ -109,7 +109,7 @@ def _llm_judge_scores(
         answer=answer,
     )
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             resp = client.models.generate_content(
                 model=model,
@@ -119,7 +119,7 @@ def _llm_judge_scores(
             break
         except Exception as exc:
             last_exc = exc
-            if attempt < 2 and _is_transient_gemini_error(exc):
+            if attempt < 3 and _is_transient_gemini_error(exc):
                 time.sleep(1.5 * (2 ** attempt))
                 continue
             raise
@@ -267,6 +267,9 @@ def run_evaluation(dataset_path: Path = DEFAULT_DATASET, output_dir: Path = OUTP
             else note
         )
         print(f"  [{flag}] {qid} ({cat:<15} | {role:<8}) -> {resp.status:<17} | {metric_str}")
+        pace_s = float(os.getenv("EVAL_DELAY_SECONDS", "0"))
+        if pace_s > 0 and cat != "guardrail_block":
+            time.sleep(pace_s)
 
     summary = {
         "timestamp": datetime.now(timezone.utc).isoformat(),

@@ -21,6 +21,7 @@ import {
   updateDocumentRole,
   reindexDocument,
   deleteDocument,
+  reviewDocumentApproval,
 } from '../lib/api'
 
 const ACCESS_OPTIONS = [
@@ -96,10 +97,17 @@ export default function DocumentsManagementView({
     setFeedback(null)
     try {
       const res = await uploadDocument(selectedFile, uploadRole)
-      setFeedback({
-        type: 'success',
-        message: `Indexed ${res.filename} (${res.chunk_count} chunks) as ${res.access_level}.`,
-      })
+      if (res.approval_status === 'pending') {
+        setFeedback({
+          type: 'error',
+          message: `Quarantined ${res.filename}: flagged by hidden-instruction scanner (${res.scan_risk}: ${(res.scan_findings || []).join(', ')}). Review & Approve in table to index.`,
+        })
+      } else {
+        setFeedback({
+          type: 'success',
+          message: `Indexed ${res.filename} (${res.chunk_count} chunks) as ${res.access_level}.`,
+        })
+      }
       setSelectedFile(null)
       if (fileInputRef.current) fileInputRef.current.value = ''
       onRefresh?.()
@@ -155,6 +163,26 @@ export default function DocumentsManagementView({
       setFeedback({
         type: 'success',
         message: `Deleted ${res.filename} (${res.chunks_deleted} chunks removed).`,
+      })
+      onRefresh?.()
+    } catch (err) {
+      setFeedback({ type: 'error', message: err.message })
+    } finally {
+      setBusyDoc('')
+    }
+  }
+
+  async function handleApproval(filename, action) {
+    setBusyDoc(filename)
+    setFeedback(null)
+    try {
+      const res = await reviewDocumentApproval(filename, action)
+      setFeedback({
+        type: 'success',
+        message:
+          action === 'approve'
+            ? `Approved & indexed ${res.filename} (${res.chunk_count} chunks).`
+            : `Rejected ${res.filename} (kept unsearchable).`,
       })
       onRefresh?.()
     } catch (err) {
@@ -423,17 +451,33 @@ export default function DocumentsManagementView({
                           </select>
                         </td>
                         <td className="px-4 py-3">
-                          {doc.status === 'Indexed' ? (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
-                              <CheckCircle2 className="h-3 w-3" />
-                              Indexed
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
-                              <Clock className="h-3 w-3" />
-                              {doc.status}
-                            </span>
-                          )}
+                          <div className="flex flex-col gap-1">
+                            {doc.status === 'Indexed' ? (
+                              <span className="inline-flex w-fit items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Indexed
+                              </span>
+                            ) : doc.status === 'Rejected' ? (
+                              <span className="inline-flex w-fit items-center gap-1 rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] font-medium text-rose-300">
+                                <AlertCircle className="h-3 w-3" />
+                                Rejected
+                              </span>
+                            ) : (
+                              <span className="inline-flex w-fit items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                                <Clock className="h-3 w-3" />
+                                {doc.status}
+                              </span>
+                            )}
+                            {doc.scan_findings?.length > 0 && (
+                              <span
+                                title={doc.scan_findings.join(', ')}
+                                className="inline-flex w-fit items-center gap-1 rounded border border-rose-500/40 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-300"
+                              >
+                                <AlertCircle className="h-2.5 w-2.5" />
+                                {doc.scan_risk} risk: {doc.scan_findings.length} flag(s)
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-4 py-3 text-right font-mono text-zinc-300">
                           {doc.chunk_count}
@@ -443,6 +487,26 @@ export default function DocumentsManagementView({
                         </td>
                         <td className="px-4 py-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
+                            {doc.approval_status === 'pending' && (
+                              <>
+                                <button
+                                  onClick={() => handleApproval(doc.filename, 'approve')}
+                                  disabled={isBusy || !apiKeyConfigured}
+                                  title="Approve & index document"
+                                  className="rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2 py-1 text-[10px] font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  onClick={() => handleApproval(doc.filename, 'reject')}
+                                  disabled={isBusy}
+                                  title="Reject document (keep unsearchable)"
+                                  className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[10px] font-semibold text-amber-200 hover:bg-amber-500/25 disabled:opacity-40"
+                                >
+                                  Reject
+                                </button>
+                              </>
+                            )}
                             <button
                               onClick={() => handleReindex(doc.filename)}
                               disabled={isBusy || !apiKeyConfigured}

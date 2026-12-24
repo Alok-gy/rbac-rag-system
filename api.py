@@ -33,8 +33,7 @@ from starlette.routing import Route
 
 from audit import AUDIT_DB_PATH, AuditStore
 from auth import AUTH_DB_PATH, AuthStore, SESSION_COOKIE_NAME, SESSION_TTL_HOURS
-from citations import format_context_block, verify_citations
-from guardrails import check_input, redact_output
+from guardrails import check_input
 from ingest import (
     CHROMA_DIR,
     COLLECTION_NAME,
@@ -43,25 +42,21 @@ from ingest import (
     MAX_UPLOAD_BYTES,
     ROLE_FLAGS,
     SUPPORTED_EXTENSIONS,
+    approve_document,
     delete_document,
+    get_approval_entry,
     infer_access_role,
     ingest_directory,
     ingest_file,
     reindex_document,
+    save_approval_entry,
     save_uploaded_file_safely,
+    scan_file_for_injections,
     update_document_role,
     validate_upload_bytes,
 )
-from rag import (
-    DEFAULT_LLM_MODEL,
-    SYSTEM_INSTRUCTION,
-    _build_user_prompt,
-    gemini_generate,
-    rewrite_query_for_retrieval,
-)
+from rag import DEFAULT_LLM_MODEL, answer_question
 from retriever import (
-    DEFAULT_FALLBACK_MAX_DISTANCE,
-    DEFAULT_MAX_DISTANCE,
     DEFAULT_TOP_K,
     RBACRetriever,
     ROLE_TO_FLAG,
@@ -638,6 +633,14 @@ async def list_documents(request: Request) -> JSONResponse:
                 continue
             doc_role = infer_access_role(path)
             chunk_count = chunks_by_file.get(path.name, 0)
+            approval = get_approval_entry(path.name, data_dir=DATA_DIR)
+            approval_status = approval.get("status", "approved")
+            if approval_status == "pending":
+                display_status = "Pending Approval"
+            elif approval_status == "rejected":
+                display_status = "Rejected"
+            else:
+                display_status = "Indexed" if chunk_count > 0 else "Pending Index"
             stat = path.stat()
             docs.append(
                 {
@@ -648,18 +651,24 @@ async def list_documents(request: Request) -> JSONResponse:
                     "access_role": doc_role,
                     "access_level": ROLE_PROFILES[doc_role]["label"],
                     "clearance": ROLE_PROFILES[doc_role]["clearance"],
-                    "status": "Indexed" if chunk_count > 0 else "Pending Index",
+                    "status": display_status,
+                    "approval_status": approval_status,
+                    "scan_risk": approval.get("risk_level", "low"),
+                    "scan_findings": approval.get("findings", []),
+                    "uploaded_by": approval.get("uploaded_by", ""),
                     "chunk_count": chunk_count,
-                    "accessible": True,
+                    "accessible": approval_status == "approved",
                     "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
                 }
             )
 
+    pending_count = sum(1 for d in docs if d["approval_status"] == "pending")
     return JSONResponse(
         {
             "role": active_role,
             "total_documents": len(docs),
-            "accessible_count": len(docs),
+            "accessible_count": len(docs) - pending_count,
+            "pending_count": pending_count,
             "restricted_count": 0,
             "documents": docs,
         }
@@ -717,12 +726,64 @@ async def upload_document(request: Request) -> JSONResponse:
     )
     final_name = dest.name
 
+    # Scan EVERY upload (including Admin uploads) for hidden prompt injections.
+    try:
+        scan = scan_file_for_injections(dest)
+    except Exception:
+        logger.exception("Injection scan failed for uploaded file %s", final_name)
+        scan = {"is_suspicious": True, "risk_level": "medium", "findings": ["scan_parse_error"]}
+
+    force_approve = str(form.get("force_approve") or "").strip().lower() == "true"
+    # Non-admin uploads ALWAYS stay unsearchable (pending) until an Admin approves them.
+    # Suspicious Admin uploads are also held for review unless explicitly force-approved.
+    must_quarantine = (user_role != "admin") or (scan["is_suspicious"] and not force_approve)
+    if must_quarantine:
+        save_approval_entry(
+            final_name,
+            "pending",
+            risk_level=scan["risk_level"],
+            findings=scan["findings"],
+            uploaded_by=user["email"],
+            data_dir=DATA_DIR,
+        )
+        _record_audit_entry({
+            "user_email": user["email"],
+            "role": user["role"],
+            "event_type": "upload_quarantined",
+            "status": "PENDING_APPROVAL",
+            "query": f"Quarantined {final_name} (tag={access_role}, risk={scan['risk_level']})",
+            "retrieved_count": 0,
+            "triggered_rule": ",".join(scan["findings"][:3]) if scan["findings"] else "non_admin_review",
+        })
+        return JSONResponse(
+            {
+                "filename": final_name,
+                "access_role": access_role,
+                "access_level": ROLE_PROFILES[access_role]["label"],
+                "chunk_count": 0,
+                "status": "Pending Approval",
+                "approval_status": "pending",
+                "scan_risk": scan["risk_level"],
+                "scan_findings": scan["findings"],
+                "size_kb": round(len(content) / 1024, 1),
+            }
+        )
+
     try:
         n_chunks = ingest_file(
             file_path=dest,
             access_role=access_role,
             chroma_dir=CHROMA_DIR,
             collection_name=COLLECTION_NAME,
+        )
+        save_approval_entry(
+            final_name,
+            "approved",
+            risk_level=scan["risk_level"],
+            findings=scan["findings"],
+            uploaded_by=user["email"],
+            reviewed_by=user["email"],
+            data_dir=DATA_DIR,
         )
     except Exception:
         logger.exception("Ingestion failed for uploaded file %s", final_name)
@@ -743,6 +804,9 @@ async def upload_document(request: Request) -> JSONResponse:
             "access_level": ROLE_PROFILES[access_role]["label"],
             "chunk_count": n_chunks,
             "status": "Indexed",
+            "approval_status": "approved",
+            "scan_risk": scan["risk_level"],
+            "scan_findings": scan["findings"],
             "size_kb": round(len(content) / 1024, 1),
         }
     )
@@ -789,84 +853,16 @@ async def chat(request: Request) -> JSONResponse:
     }
     filtered_out_pool = sum(filtered_by_tier.values())
 
-    # Stage 1: Input guardrail (always executes first, even offline!).
-    t_g = time.perf_counter()
-    in_guard = check_input(
-        query=query,
-        user_role=role,
-        use_llm=use_llm_guardrail and _api_key_configured(),
-    )
-    guardrail_ms = round((time.perf_counter() - t_g) * 1000, 1)
-
-    if not in_guard.allowed:
-        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-        payload = {
-            "status": "GUARDRAIL BLOCKED",
-            "answer": f"Request blocked by security guardrail: {in_guard.reason}",
-            "role": role,
-            "query": query,
-            "timestamp": timestamp,
-            "retrieved_chunks": [],
-            "verified_sources": [],
-            "valid_citations": [],
-            "invalid_citations": [],
-            "citation_warning": None,
-            "required_clearance": None,
-            "input_guardrail": {
-                "allowed": False,
-                "reason": in_guard.reason,
-                "triggered_by": in_guard.triggered_by,
-                "matched_rule": in_guard.matched_rule,
-                "classifier_note": in_guard.classifier_note,
-            },
-            "output_guardrail": None,
-            "audit": {
-                "rbac_filter": rbac_filter,
-                "total_chunks": total_chunks,
-                "permitted_pool": permitted_pool,
-                "filtered_out_pool": filtered_out_pool,
-                "filtered_by_tier": filtered_by_tier,
-                "stages": [
-                    {"name": "Input Guardrail", "status": "blocked", "latency_ms": guardrail_ms, "detail": in_guard.matched_rule or "blocked"},
-                    {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Skipped after guardrail block"},
-                    {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
-                    {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
-                    {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
-                ],
-                "total_latency_ms": total_ms,
-            },
-        }
-        _record_audit_entry({
-            "timestamp": timestamp,
-            "user_email": user["email"],
-            "role": role,
-            "event_type": "query",
-            "status": payload["status"],
-            "query": query,
-            "latency_ms": total_ms,
-            "retrieved_count": 0,
-            "filtered_out_count": filtered_out_pool,
-            "redaction_count": 0,
-            "triggered_rule": in_guard.matched_rule,
-        })
-        return JSONResponse(payload)
-
-    # Check live backend readiness before calling Gemini embeddings/generation.
-    if not _api_key_configured():
-        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-        return JSONResponse(
-            {
-                "status": "SETUP REQUIRED",
-                "answer": (
-                    "**Gemini API key not configured.**\n\n"
-                    "Input guardrails passed, and RBAC metadata filtering is active—add `GEMINI_API_KEY` "
-                    "to `.env` and run ingestion to enable live vector search and Gemini answers:\n\n"
-                    "```powershell\n"
-                    "Copy-Item .env.example .env\n"
-                    "# Set GEMINI_API_KEY in .env\n"
-                    ".\\venv\\Scripts\\python.exe ingest.py\n"
-                    "```"
-                ),
+    # Fast offline readiness checks: run regex guardrail first even without key/index.
+    if not _api_key_configured() or _get_retriever_or_none()[0] is None:
+        t_g = time.perf_counter()
+        in_guard = check_input(query=query, user_role=role, use_llm=False)
+        guardrail_ms = round((time.perf_counter() - t_g) * 1000, 1)
+        if not in_guard.allowed:
+            total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+            payload = {
+                "status": "GUARDRAIL BLOCKED",
+                "answer": f"Request blocked by security guardrail: {in_guard.reason}",
                 "role": role,
                 "query": query,
                 "timestamp": timestamp,
@@ -877,11 +873,11 @@ async def chat(request: Request) -> JSONResponse:
                 "citation_warning": None,
                 "required_clearance": None,
                 "input_guardrail": {
-                    "allowed": True,
+                    "allowed": False,
                     "reason": in_guard.reason,
                     "triggered_by": in_guard.triggered_by,
                     "matched_rule": in_guard.matched_rule,
-                    "classifier_note": "GEMINI_API_KEY unset; regex layer passed.",
+                    "classifier_note": in_guard.classifier_note,
                 },
                 "output_guardrail": None,
                 "audit": {
@@ -891,30 +887,46 @@ async def chat(request: Request) -> JSONResponse:
                     "filtered_out_pool": filtered_out_pool,
                     "filtered_by_tier": filtered_by_tier,
                     "stages": [
-                        {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Regex passed"},
-                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "GEMINI_API_KEY required"},
-                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "GEMINI_API_KEY required"},
-                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
-                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
+                        {"name": "Input Guardrail", "status": "blocked", "latency_ms": guardrail_ms, "detail": in_guard.matched_rule or "blocked"},
+                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Skipped after guardrail block"},
+                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
+                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
                     ],
                     "total_latency_ms": total_ms,
                 },
             }
-        )
+            _record_audit_entry({
+                "timestamp": timestamp,
+                "user_email": user["email"],
+                "role": role,
+                "event_type": "query",
+                "status": payload["status"],
+                "query": query,
+                "latency_ms": total_ms,
+                "retrieved_count": 0,
+                "filtered_out_count": filtered_out_pool,
+                "redaction_count": 0,
+                "triggered_rule": in_guard.matched_rule,
+            })
+            return JSONResponse(payload)
 
-    retriever, idx_err = _get_retriever_or_none()
-    if retriever is None:
+        retriever, idx_err = _get_retriever_or_none()
         total_ms = round((time.perf_counter() - t_start) * 1000, 1)
+        if not _api_key_configured():
+            setup_msg = (
+                "**Gemini API key not configured.**\n\n"
+                "Input guardrails passed, and RBAC metadata filtering is active—add `GEMINI_API_KEY` "
+                "to `.env` and run ingestion to enable live vector search and Gemini answers."
+            )
+            setup_detail = "GEMINI_API_KEY required"
+        else:
+            setup_msg = f"**Vector store not initialized.** {idx_err}"
+            setup_detail = "Run ingest.py first"
         return JSONResponse(
             {
                 "status": "SETUP REQUIRED",
-                "answer": (
-                    f"**Vector store not initialized.** {idx_err}\n\n"
-                    "Run ingestion in PowerShell:\n\n"
-                    "```powershell\n"
-                    ".\\venv\\Scripts\\python.exe ingest.py\n"
-                    "```"
-                ),
+                "answer": setup_msg,
                 "role": role,
                 "query": query,
                 "timestamp": timestamp,
@@ -939,200 +951,143 @@ async def chat(request: Request) -> JSONResponse:
                     "filtered_out_pool": filtered_out_pool,
                     "filtered_by_tier": filtered_by_tier,
                     "stages": [
-                        {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Allowed"},
-                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Run ingest.py first"},
-                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
-                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
-                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for index"},
+                        {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Regex passed"},
+                        {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": setup_detail},
+                        {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": setup_detail},
+                        {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
+                        {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "Waiting for LLM"},
                     ],
                     "total_latency_ms": total_ms,
                 },
             }
         )
 
-    # Stage 2: RBAC-filtered ChromaDB hybrid retrieval (includes fuzzy typo tolerance).
-    t_r = time.perf_counter()
-    used_fallback = False
-    rewritten_query: str | None = None
+    # Single source of truth: delegate end-to-end execution to rag.answer_question()
+    # (gains parallel guardrail+retrieval, on-miss query rewrite, grounded refusal
+    # classification, and @traceable LangSmith observability).
+    retriever, _ = _get_retriever_or_none()
     try:
-        chunks = retriever.retrieve(query=query, role=role, top_k=top_k, mode=search_mode)
-        # On miss only: spell-correct / normalize the raw query via Gemini and retry
-        # once with a relaxed semantic cutoff strictly inside the RBAC-permitted pool.
-        if not chunks and DEFAULT_MAX_DISTANCE < DEFAULT_FALLBACK_MAX_DISTANCE:
-            candidate_q = rewrite_query_for_retrieval(query)
-            if candidate_q and candidate_q.strip().lower() != query.strip().lower():
-                rewritten_query = candidate_q
-            chunks = retriever.retrieve(
-                query=candidate_q,
-                role=role,
-                top_k=top_k,
-                max_distance=DEFAULT_FALLBACK_MAX_DISTANCE,
-                mode=search_mode,
-            )
-            used_fallback = bool(chunks)
+        rag_res = answer_question(
+            query=query,
+            role=role,
+            retriever=retriever,
+            top_k=top_k,
+            use_llm_guardrail=use_llm_guardrail,
+            redact_emails=redact_emails,
+            mode=search_mode,
+        )
     except Exception:
-        logger.exception("Vector retrieval failed for role=%s", role)
-        return JSONResponse({"error": "Retrieval failed due to an internal error."}, status_code=500)
-    retrieval_ms = round((time.perf_counter() - t_r) * 1000, 1)
-
-    if not chunks:
-        # Hint which clearance tier is commonly associated without revealing any chunk content.
-        lower_q = query.lower()
-        required_clearance = None
-        if any(k in lower_q for k in ("bonus", "ebitda", "revenue", "wire", "treasury", "payroll", "budget")):
-            if not _is_role_allowed("finance", role):
-                required_clearance = "Finance or Admin"
-        elif any(k in lower_q for k in ("salary", "ssn", "compensation", "pip", "review", "directory")):
-            if not _is_role_allowed("hr", role):
-                required_clearance = "HR or Admin"
-
-        total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-        if required_clearance:
-            answer_text = (
-                f"Access restricted for role **{ROLE_PROFILES[role]['label']}**. "
-                f"This topic may require **{required_clearance}** clearance."
-            )
-        else:
-            answer_text = (
-                f"No relevant information was found in documents permitted for role "
-                f"**{ROLE_PROFILES[role]['label']}**. Try rephrasing your question or checking spelling."
-            )
-        payload = {
-            "status": "NO PERMITTED DATA",
-            "answer": answer_text,
-            "role": role,
-            "query": query,
-            "timestamp": timestamp,
-            "retrieved_chunks": [],
-            "verified_sources": [],
-            "valid_citations": [],
-            "invalid_citations": [],
-            "citation_warning": None,
-            "required_clearance": required_clearance,
-            "input_guardrail": {
-                "allowed": True,
-                "reason": in_guard.reason,
-                "triggered_by": in_guard.triggered_by,
-                "matched_rule": None,
-                "classifier_note": in_guard.classifier_note,
-            },
-            "output_guardrail": None,
-            "audit": {
-                "rbac_filter": rbac_filter,
-                "total_chunks": total_chunks,
-                "permitted_pool": permitted_pool,
-                "filtered_out_pool": filtered_out_pool,
-                "filtered_by_tier": filtered_by_tier,
-                "stages": [
-                    {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": "Allowed"},
-                    {"name": "RBAC Vector Search", "status": "blocked", "latency_ms": retrieval_ms, "detail": f"0 matches in {permitted_pool} permitted chunks"},
-                    {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
-                    {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
-                    {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
-                ],
-                "total_latency_ms": total_ms,
-            },
-        }
-        _record_audit_entry({
-            "timestamp": timestamp,
-            "user_email": user["email"],
-            "role": role,
-            "event_type": "query",
-            "status": payload["status"],
-            "query": query,
-            "latency_ms": total_ms,
-            "retrieved_count": 0,
-            "filtered_out_count": filtered_out_pool,
-            "redaction_count": 0,
-            "triggered_rule": required_clearance,
-        })
-        return JSONResponse(payload)
-
-    # Stage 3: Grounded Gemini generation.
-    t_l = time.perf_counter()
-    try:
-        context_block = format_context_block(chunks)
-        user_prompt = _build_user_prompt(query=query, role=role, context_block=context_block)
-        raw_answer = gemini_generate(SYSTEM_INSTRUCTION, user_prompt)
-    except Exception:
-        logger.exception("LLM generation failed for role=%s", role)
+        logger.exception("RAG pipeline failed for role=%s", role)
         return JSONResponse({"error": "Answer generation failed due to an internal error."}, status_code=500)
-    llm_ms = round((time.perf_counter() - t_l) * 1000, 1)
-
-    # Stage 4: Regex citation verification.
-    t_c = time.perf_counter()
-    cit = verify_citations(raw_answer, chunks)
-    cit_ms = round((time.perf_counter() - t_c) * 1000, 1)
-
-    # Stage 5: Output PII / secret redaction.
-    t_o = time.perf_counter()
-    out_guard = redact_output(cit.cleaned_answer, redact_emails=redact_emails)
-    out_ms = round((time.perf_counter() - t_o) * 1000, 1)
-
-    # Classify grounded refusals accurately (matches rag.py so paraphrased/fallback
-    # misses never report ALLOWED when permitted documents didn't answer the question).
-    no_data_phrase = "the permitted documents available to your role do not contain that information"
-    is_grounded_refusal = (
-        no_data_phrase in out_guard.sanitized_text.lower() and not cit.valid_citations
-    )
-    final_status = "NO PERMITTED DATA" if is_grounded_refusal else "ALLOWED"
-
-    required_clearance = None
-    if is_grounded_refusal:
-        lower_q = query.lower()
-        if any(k in lower_q for k in ("bonus", "ebitda", "revenue", "wire", "treasury", "payroll", "budget")):
-            if not _is_role_allowed("finance", role):
-                required_clearance = "Finance or Admin"
-        elif any(k in lower_q for k in ("salary", "ssn", "compensation", "pip", "review", "directory")):
-            if not _is_role_allowed("hr", role):
-                required_clearance = "HR or Admin"
 
     total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-    redactions_payload = [{"category": e.category, "count": e.count} for e in out_guard.redactions]
-    if used_fallback and rewritten_query:
-        retrieval_detail = f"{len(chunks)} retrieved (rewritten: '{rewritten_query[:40]}') / {filtered_out_pool} filtered"
-    elif used_fallback:
-        retrieval_detail = f"{len(chunks)} retrieved (relaxed match) / {filtered_out_pool} filtered"
+    t_map = rag_res.stage_timings or {}
+    guardrail_ms = float(t_map.get("guardrail_ms", 0.0))
+    retrieval_ms = float(t_map.get("retrieval_ms", 0.0))
+    llm_ms = float(t_map.get("llm_ms", 0.0))
+    cit_ms = float(t_map.get("citation_ms", 0.0))
+    out_ms = float(t_map.get("output_ms", 0.0))
+
+    in_guard = rag_res.input_guardrail
+    out_guard = rag_res.output_guardrail
+    status = rag_res.status
+    answer_text = rag_res.answer
+
+    # Hint clearance tier only for known restricted topics without exposing chunk content.
+    required_clearance = None
+    if status == "NO PERMITTED DATA":
+        lower_q = query.lower()
+        if any(k in lower_q for k in ("bonus", "ebitda", "revenue", "wire", "treasury", "payroll", "budget")):
+            if not _is_role_allowed("finance", role):
+                required_clearance = "Finance or Admin"
+        elif any(k in lower_q for k in ("salary", "ssn", "compensation", "pip", "review", "directory")):
+            if not _is_role_allowed("hr", role):
+                required_clearance = "HR or Admin"
+        elif any(k in lower_q for k in ("sev-1", "break-glass", "incident runbook", "ciso")):
+            if not _is_role_allowed("admin", role):
+                required_clearance = "Admin"
+
+        if not rag_res.retrieved_chunks:
+            if required_clearance:
+                answer_text = (
+                    f"Access restricted for role **{ROLE_PROFILES[role]['label']}**. "
+                    f"This topic may require **{required_clearance}** clearance."
+                )
+            else:
+                answer_text = (
+                    f"No relevant information was found in documents permitted for role "
+                    f"**{ROLE_PROFILES[role]['label']}**. Try rephrasing your question or checking spelling."
+                )
+
+    is_blocked = status == "GUARDRAIL BLOCKED"
+    is_no_data = status == "NO PERMITTED DATA"
+    redactions_payload = (
+        [{"category": e.category, "count": e.count} for e in out_guard.redactions]
+        if out_guard is not None
+        else []
+    )
+    if is_blocked:
+        stages = [
+            {"name": "Input Guardrail", "status": "blocked", "latency_ms": guardrail_ms, "detail": (in_guard.matched_rule if in_guard else None) or "blocked"},
+            {"name": "RBAC Vector Search", "status": "skipped", "latency_ms": 0.0, "detail": "Skipped after guardrail block"},
+            {"name": "Gemini Synthesis", "status": "skipped", "latency_ms": 0.0, "detail": "LLM never invoked"},
+            {"name": "Citation Verifier", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+            {"name": "Output Redactor", "status": "skipped", "latency_ms": 0.0, "detail": "No output generated"},
+        ]
     else:
-        retrieval_detail = f"{len(chunks)} retrieved / {filtered_out_pool} filtered"
+        n_chunks = len(rag_res.retrieved_chunks)
+        if rag_res.used_fallback and rag_res.rewritten_query:
+            retrieval_detail = f"{n_chunks} retrieved (rewritten: '{rag_res.rewritten_query[:40]}') / {filtered_out_pool} filtered"
+        elif rag_res.used_fallback:
+            retrieval_detail = f"{n_chunks} retrieved (relaxed match) / {filtered_out_pool} filtered"
+        elif n_chunks == 0:
+            retrieval_detail = f"0 matches in {permitted_pool} permitted chunks"
+        else:
+            retrieval_detail = f"{n_chunks} retrieved / {filtered_out_pool} filtered"
+
+        stages = [
+            {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": (in_guard.classifier_note if in_guard else None) or "Passed"},
+            {"name": "RBAC Vector Search", "status": "blocked" if is_no_data else "passed", "latency_ms": retrieval_ms, "detail": retrieval_detail},
+            {"name": "Gemini Synthesis", "status": "skipped" if (is_no_data and not rag_res.retrieved_chunks) else "passed", "latency_ms": llm_ms, "detail": "LLM never invoked" if (is_no_data and not rag_res.retrieved_chunks) else rag_res.model_used},
+            {"name": "Citation Verifier", "status": "skipped" if is_no_data else ("passed" if not rag_res.invalid_citations else "warn"), "latency_ms": cit_ms, "detail": "No relevant facts in permitted chunks" if is_no_data else f"{len(rag_res.valid_citations)} valid, {len(rag_res.invalid_citations)} stripped"},
+            {"name": "Output Redactor", "status": "skipped" if out_guard is None else ("warn" if out_guard.was_redacted else "passed"), "latency_ms": out_ms, "detail": "No output generated" if out_guard is None else f"{out_guard.total_redactions} redacted"},
+        ]
 
     payload = {
-        "status": final_status,
-        "answer": out_guard.sanitized_text,
+        "status": status,
+        "answer": answer_text,
         "role": role,
         "query": query,
         "timestamp": timestamp,
-        "retrieved_chunks": [] if is_grounded_refusal else [_serialize_chunk(c) for c in chunks],
-        "verified_sources": [] if is_grounded_refusal else [_serialize_chunk(c) for c in cit.verified_sources],
-        "valid_citations": cit.valid_citations,
-        "invalid_citations": cit.invalid_citations,
-        "citation_warning": None if is_grounded_refusal else cit.warning,
+        "retrieved_chunks": [] if (is_blocked or is_no_data) else [_serialize_chunk(c) for c in rag_res.retrieved_chunks],
+        "verified_sources": [] if (is_blocked or is_no_data) else [_serialize_chunk(c) for c in rag_res.verified_sources],
+        "valid_citations": rag_res.valid_citations,
+        "invalid_citations": rag_res.invalid_citations,
+        "citation_warning": rag_res.citation_warning,
         "required_clearance": required_clearance,
         "input_guardrail": {
-            "allowed": True,
-            "reason": in_guard.reason,
-            "triggered_by": in_guard.triggered_by,
-            "matched_rule": None,
-            "classifier_note": in_guard.classifier_note,
+            "allowed": bool(in_guard.allowed) if in_guard else True,
+            "reason": in_guard.reason if in_guard else "",
+            "triggered_by": in_guard.triggered_by if in_guard else "none",
+            "matched_rule": in_guard.matched_rule if in_guard else None,
+            "classifier_note": in_guard.classifier_note if in_guard else None,
         },
-        "output_guardrail": {
-            "was_redacted": out_guard.was_redacted,
-            "total_redactions": out_guard.total_redactions,
-            "redactions": redactions_payload,
-        },
+        "output_guardrail": (
+            {
+                "was_redacted": out_guard.was_redacted,
+                "total_redactions": out_guard.total_redactions,
+                "redactions": redactions_payload,
+            }
+            if out_guard is not None
+            else None
+        ),
         "audit": {
             "rbac_filter": rbac_filter,
             "total_chunks": total_chunks,
             "permitted_pool": permitted_pool,
             "filtered_out_pool": filtered_out_pool,
             "filtered_by_tier": filtered_by_tier,
-            "stages": [
-                {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": in_guard.classifier_note or "Passed"},
-                {"name": "RBAC Vector Search", "status": "blocked" if is_grounded_refusal else "passed", "latency_ms": retrieval_ms, "detail": retrieval_detail},
-                {"name": "Gemini Synthesis", "status": "passed", "latency_ms": llm_ms, "detail": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)},
-                {"name": "Citation Verifier", "status": "skipped" if is_grounded_refusal else ("passed" if cit.all_valid else "warn"), "latency_ms": cit_ms, "detail": "No relevant facts in permitted chunks" if is_grounded_refusal else f"{len(cit.valid_citations)} valid, {len(cit.invalid_citations)} stripped"},
-                {"name": "Output Redactor", "status": "warn" if out_guard.was_redacted else "passed", "latency_ms": out_ms, "detail": f"{out_guard.total_redactions} redacted"},
-            ],
+            "stages": stages,
             "total_latency_ms": total_ms,
         },
     }
@@ -1144,10 +1099,10 @@ async def chat(request: Request) -> JSONResponse:
         "status": payload["status"],
         "query": query,
         "latency_ms": total_ms,
-        "retrieved_count": len(chunks),
+        "retrieved_count": len(payload["retrieved_chunks"]),
         "filtered_out_count": filtered_out_pool,
-        "redaction_count": out_guard.total_redactions,
-        "triggered_rule": None,
+        "redaction_count": out_guard.total_redactions if out_guard is not None else 0,
+        "triggered_rule": (in_guard.matched_rule if (is_blocked and in_guard) else required_clearance),
     })
     return JSONResponse(payload)
 
@@ -1284,6 +1239,45 @@ async def manage_document_delete(request: Request) -> JSONResponse:
     return JSONResponse(result)
 
 
+async def manage_document_approve(request: Request) -> JSONResponse:
+    user, err_resp = _require_user(request)
+    if err_resp is not None or user is None:
+        return err_resp
+    if user["role"] != "admin":
+        return JSONResponse({"error": "Admin clearance required to approve or reject documents."}, status_code=403)
+    try:
+        body = await request.json()
+        filename = str(body.get("filename") or "")
+        action = str(body.get("action") or "")
+        if action.strip().lower() == "approve" and not _api_key_configured():
+            return JSONResponse({"error": "GEMINI_API_KEY must be configured to approve and index documents."}, status_code=503)
+        result = approve_document(
+            filename,
+            action,
+            reviewed_by=user["email"],
+            data_dir=DATA_DIR,
+            chroma_dir=CHROMA_DIR,
+            collection_name=COLLECTION_NAME,
+        )
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except FileNotFoundError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    except Exception:
+        logger.exception("Document approval action failed")
+        return JSONResponse({"error": "Document approval action failed due to an internal error."}, status_code=500)
+
+    _record_audit_entry({
+        "user_email": user["email"],
+        "role": user["role"],
+        "event_type": f"doc_{result['approval_status']}",
+        "status": "SUCCESS",
+        "query": f"{result['approval_status'].upper()} {result['filename']} ({result['chunk_count']} chunks)",
+        "retrieved_count": result["chunk_count"],
+    })
+    return JSONResponse(result)
+
+
 routes = [
     Route("/api/health", health, methods=["GET"]),
     Route("/api/auth/login", auth_login, methods=["POST"]),
@@ -1298,6 +1292,7 @@ routes = [
     Route("/api/documents", list_documents, methods=["GET"]),
     Route("/api/documents/upload", upload_document, methods=["POST"]),
     Route("/api/documents/manage/role", manage_document_role, methods=["POST"]),
+    Route("/api/documents/manage/approve", manage_document_approve, methods=["POST"]),
     Route("/api/documents/manage/reindex", manage_document_reindex, methods=["POST"]),
     Route("/api/documents/manage/delete", manage_document_delete, methods=["POST"]),
     Route("/api/chat", chat, methods=["POST"]),

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -91,6 +92,9 @@ class RAGResponse:
     latency_ms: float = 0.0
     model_used: str = DEFAULT_LLM_MODEL
     error: str | None = None
+    stage_timings: dict[str, float] = field(default_factory=dict)
+    rewritten_query: str | None = None
+    used_fallback: bool = False
 
 
 def _build_user_prompt(query: str, role: str, context_block: str) -> str:
@@ -116,6 +120,16 @@ def _is_transient_gemini_error(exc: Exception) -> bool:
     return any(tok in msg for tok in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED"))
 
 
+def _retry_delay_for_error(exc: Exception, attempt: int) -> float:
+    msg = str(exc)
+    if "429" in msg or "RESOURCE_EXHAUSTED" in msg.upper():
+        m = re.search(r"retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s", msg)
+        if m:
+            return min(float(m.group(1)) + 2.0, 65.0)
+        return min(15.0 * (2 ** attempt), 60.0)
+    return 1.5 * (2 ** attempt)
+
+
 def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = None) -> str:
     """Call Google Gemini to synthesize a grounded answer with transient retry backoff."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -127,7 +141,7 @@ def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = No
     chosen_model = (model or os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)).strip()
     client = _get_gemini_client(api_key)
     last_exc: Exception | None = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             resp = client.models.generate_content(
                 model=chosen_model,
@@ -140,8 +154,8 @@ def gemini_generate(system_prompt: str, user_prompt: str, model: str | None = No
             return (resp.text or "").strip()
         except Exception as exc:
             last_exc = exc
-            if attempt < 2 and _is_transient_gemini_error(exc):
-                time.sleep(1.0 * (2 ** attempt))
+            if attempt < 3 and _is_transient_gemini_error(exc):
+                time.sleep(_retry_delay_for_error(exc, attempt))
                 continue
             raise
     raise last_exc  # pragma: no cover
@@ -192,21 +206,31 @@ def answer_question(
     llm_classifier: ClassifierFn | None = None,
     llm_fn: LLMFn | None = None,
     redact_emails: bool = False,
+    mode: str | None = None,
 ) -> RAGResponse:
     """Execute the full secure RBAC RAG pipeline for one question."""
     t0 = time.perf_counter()
     model_used = os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip()
+    timings: dict[str, float] = {
+        "guardrail_ms": 0.0,
+        "retrieval_ms": 0.0,
+        "llm_ms": 0.0,
+        "citation_ms": 0.0,
+        "output_ms": 0.0,
+    }
 
     # 1. Fail-closed role validation.
     normalized_role = RBACRetriever.normalize_role(role)
 
     # 2. Fast synchronous regex/validation guardrail (0 ms; blocks obvious attacks
     # before making any embedding or LLM API calls).
+    t_g = time.perf_counter()
     regex_guard = check_input(
         query=query,
         user_role=normalized_role,
         use_llm=False,
     )
+    timings["guardrail_ms"] = round((time.perf_counter() - t_g) * 1000, 1)
     if not regex_guard.allowed:
         elapsed = (time.perf_counter() - t0) * 1000
         return RAGResponse(
@@ -217,28 +241,29 @@ def answer_question(
             input_guardrail=regex_guard,
             latency_ms=round(elapsed, 1),
             model_used=model_used,
+            stage_timings=timings,
         )
 
     # 3. Run optional LLM input classifier in parallel with RBAC-filtered ChromaDB retrieval.
     # If the classifier blocks, retrieved chunks are discarded immediately and the synthesis
     # LLM is NEVER called.
     active_retriever = retriever or RBACRetriever()
+    def _timed_guard():
+        tg = time.perf_counter()
+        res = check_input(query, normalized_role, True, llm_classifier)
+        return res, round((time.perf_counter() - tg) * 1000, 1)
+
+    def _timed_retrieve():
+        tr = time.perf_counter()
+        res = active_retriever.retrieve(query=query, role=normalized_role, top_k=top_k, mode=mode)
+        return res, round((time.perf_counter() - tr) * 1000, 1)
+
     if use_llm_guardrail:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            guard_future = pool.submit(
-                check_input,
-                query,
-                normalized_role,
-                True,
-                llm_classifier,
-            )
-            ret_future = pool.submit(
-                active_retriever.retrieve,
-                query,
-                normalized_role,
-                top_k,
-            )
-            in_guard = guard_future.result()
+            guard_future = pool.submit(_timed_guard)
+            ret_future = pool.submit(_timed_retrieve)
+            in_guard, g_ms = guard_future.result()
+            timings["guardrail_ms"] = round(timings["guardrail_ms"] + g_ms, 1)
             if not in_guard.allowed:
                 elapsed = (time.perf_counter() - t0) * 1000
                 return RAGResponse(
@@ -249,24 +274,35 @@ def answer_question(
                     input_guardrail=in_guard,
                     latency_ms=round(elapsed, 1),
                     model_used=model_used,
+                    stage_timings=timings,
                 )
-            chunks = ret_future.result()
+            chunks, r_ms = ret_future.result()
+            timings["retrieval_ms"] = r_ms
     else:
         in_guard = regex_guard
-        chunks = active_retriever.retrieve(query=query, role=normalized_role, top_k=top_k)
+        chunks, r_ms = _timed_retrieve()
+        timings["retrieval_ms"] = r_ms
 
     # If strict distance + fuzzy BM25 found nothing, rewrite the raw query once
     # to fix typos/wording and retry with a relaxed semantic cutoff strictly
     # inside the ALREADY RBAC-filtered pool. Grounded refusal check below ensures
     # restricted queries still return NO PERMITTED DATA.
+    used_fallback = False
+    rewritten_query: str | None = None
     if not chunks and active_retriever.max_distance is not None and active_retriever.max_distance < DEFAULT_FALLBACK_MAX_DISTANCE:
-        rewritten_query = rewrite_query_for_retrieval(query, model=model_used)
+        t_fb = time.perf_counter()
+        candidate_q = rewrite_query_for_retrieval(query, model=model_used)
+        if candidate_q and candidate_q.strip().lower() != query.strip().lower():
+            rewritten_query = candidate_q
         chunks = active_retriever.retrieve(
-            query=rewritten_query,
+            query=candidate_q,
             role=normalized_role,
             top_k=top_k,
             max_distance=DEFAULT_FALLBACK_MAX_DISTANCE,
+            mode=mode,
         )
+        timings["retrieval_ms"] = round(timings["retrieval_ms"] + (time.perf_counter() - t_fb) * 1000, 1)
+        used_fallback = bool(chunks)
 
     if not chunks:
         elapsed = (time.perf_counter() - t0) * 1000
@@ -282,19 +318,28 @@ def answer_question(
             input_guardrail=in_guard,
             latency_ms=round(elapsed, 1),
             model_used=model_used,
+            stage_timings=timings,
+            rewritten_query=rewritten_query,
+            used_fallback=False,
         )
 
     # 4. Grounded LLM synthesis with labeled [S1], [S2]... sources.
+    t_l = time.perf_counter()
     context_block = format_context_block(chunks)
     user_prompt = _build_user_prompt(query=query, role=normalized_role, context_block=context_block)
     generate = llm_fn or (lambda sys_p, usr_p: gemini_generate(sys_p, usr_p, model=model_used))
     raw_answer = generate(SYSTEM_INSTRUCTION, user_prompt)
+    timings["llm_ms"] = round((time.perf_counter() - t_l) * 1000, 1)
 
     # 5. Regex citation verification.
+    t_c = time.perf_counter()
     citation_check = verify_citations(raw_answer, chunks)
+    timings["citation_ms"] = round((time.perf_counter() - t_c) * 1000, 1)
 
     # 6. Output PII / secret redaction.
+    t_o = time.perf_counter()
     out_guard = redact_output(citation_check.cleaned_answer, redact_emails=redact_emails)
+    timings["output_ms"] = round((time.perf_counter() - t_o) * 1000, 1)
 
     # 7. Classify grounded refusals accurately so audit logs, UI badges, and evals
     # report NO PERMITTED DATA instead of ALLOWED when permitted context didn't answer.
@@ -320,6 +365,9 @@ def answer_question(
         output_guardrail=out_guard,
         latency_ms=round(elapsed, 1),
         model_used=model_used,
+        stage_timings=timings,
+        rewritten_query=rewritten_query,
+        used_fallback=used_fallback,
     )
 
 
