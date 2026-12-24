@@ -57,6 +57,7 @@ from ingest import (
 )
 from rag import DEFAULT_LLM_MODEL, answer_question
 from retriever import (
+    DEFAULT_MAX_DISTANCE,
     DEFAULT_TOP_K,
     RBACRetriever,
     ROLE_TO_FLAG,
