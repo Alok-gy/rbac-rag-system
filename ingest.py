@@ -809,10 +809,21 @@ def reindex_document(
     collection_name: str = COLLECTION_NAME,
     embed_fn: EmbedFn | None = None,
 ) -> dict:
-    """Delete stale chunks for one document and re-index it with its authoritative role."""
+    """Delete stale chunks for one document and re-index it with its authoritative role.
+
+    Refuses to index documents whose approval status is 'pending' or 'rejected'
+    so re-indexing can never bypass the Admin approval quarantine gate.
+    """
     safe_name, target_path = _validate_safe_filename(filename, data_dir)
     if not target_path.exists():
         raise FileNotFoundError(f"Document '{safe_name}' not found.")
+
+    approval = get_approval_entry(safe_name, data_dir=data_dir)
+    if approval.get("status") in {"pending", "rejected"}:
+        raise ValueError(
+            f"Cannot re-index '{safe_name}' while status is '{approval['status']}'. "
+            "Approve the document first."
+        )
 
     role_key = infer_access_role(target_path)
     col = get_chroma_collection(chroma_dir, collection_name, reset=False)

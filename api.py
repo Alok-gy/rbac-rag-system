@@ -33,7 +33,7 @@ from starlette.routing import Route
 
 from audit import AUDIT_DB_PATH, AuditStore
 from auth import AUTH_DB_PATH, AuthStore, SESSION_COOKIE_NAME, SESSION_TTL_HOURS
-from guardrails import check_input
+from guardrails import check_input, redact_output
 from ingest import (
     CHROMA_DIR,
     COLLECTION_NAME,
@@ -298,7 +298,10 @@ def _is_role_allowed(doc_role: str, active_role: str) -> bool:
     return bool(flag_key and flags.get(flag_key, False))
 
 
-def _serialize_chunk(c) -> dict:
+def _serialize_chunk(c, redact_emails: bool = False) -> dict:
+    # Defense-in-depth: redact PII & secrets inside returned source snippets too,
+    # not just inside the synthesized answer.
+    safe_text = redact_output(c.text or "", redact_emails=redact_emails).sanitized_text
     return {
         "chunk_id": c.chunk_id,
         "source_id": c.source_id,
@@ -311,7 +314,7 @@ def _serialize_chunk(c) -> dict:
         "bm25_score": getattr(c, "bm25_score", 0.0),
         "rrf_score": getattr(c, "rrf_score", 0.0),
         "match_type": getattr(c, "match_type", "vector"),
-        "text": c.text,
+        "text": safe_text,
     }
 
 
@@ -509,8 +512,17 @@ async def auth_forgot_password(request: Request) -> JSONResponse:
     payload: dict = {
         "message": "If an active account exists for that email, a password reset token has been issued (valid 15 min)."
     }
-    # Only include the raw reset token directly in DEMO_MODE when SMTP isn't wired up.
-    if reset_info is not None and _demo_mode_enabled() and not os.getenv("SMTP_HOST"):
+    # Only include the raw reset token directly in DEMO_MODE on loopback/local test hosts
+    # when SMTP isn't wired up — prevents remote account takeover even if DEMO_MODE is misconfigured.
+    client_host = (request.client.host if request.client else "").strip().lower()
+    is_local_dev = client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
+    allow_demo_reset = os.getenv("ALLOW_DEMO_RESET_TOKEN", "false").strip().lower() == "true"
+    if (
+        reset_info is not None
+        and _demo_mode_enabled()
+        and not os.getenv("SMTP_HOST")
+        and (is_local_dev or allow_demo_reset)
+    ):
         payload["demo_reset_token"] = reset_info[0]
         payload["expires_at"] = reset_info[1]
     return JSONResponse(payload)
@@ -1059,8 +1071,8 @@ async def chat(request: Request) -> JSONResponse:
         "role": role,
         "query": query,
         "timestamp": timestamp,
-        "retrieved_chunks": [] if (is_blocked or is_no_data) else [_serialize_chunk(c) for c in rag_res.retrieved_chunks],
-        "verified_sources": [] if (is_blocked or is_no_data) else [_serialize_chunk(c) for c in rag_res.verified_sources],
+        "retrieved_chunks": [] if (is_blocked or is_no_data) else [_serialize_chunk(c, redact_emails=redact_emails) for c in rag_res.retrieved_chunks],
+        "verified_sources": [] if (is_blocked or is_no_data) else [_serialize_chunk(c, redact_emails=redact_emails) for c in rag_res.verified_sources],
         "valid_citations": rag_res.valid_citations,
         "invalid_citations": rag_res.invalid_citations,
         "citation_warning": rag_res.citation_warning,

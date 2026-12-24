@@ -390,6 +390,96 @@ def test_poisoning_quarantine_and_approval() -> None:
     print("[PASS] 20. Document poisoning quarantine, hidden-instruction scan & admin-only approval gate")
 
 
+def test_chunk_redaction() -> None:
+    """Verify returned source chunk snippets redact PII & secrets (not just the LLM answer)."""
+    from types import SimpleNamespace
+
+    fake_aq = "AQ." + "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    fake_chunk = SimpleNamespace(
+        chunk_id="c1",
+        source_id="S1",
+        filename="hr_employee_directory.xlsx",
+        file_type="xlsx",
+        section="Row 1",
+        access_level="HR",
+        distance=0.22,
+        similarity=0.78,
+        bm25_score=2.5,
+        rrf_score=0.016,
+        match_type="hybrid",
+        text=(
+            f"Maya Chen (EMP-1001, base $295,000) SSN 900-11-4821, phone 555-0101, "
+            f"API key {fake_aq}, routing code 021000021, account number 000492817364, "
+            f"email m.chen@novatech.example."
+        ),
+    )
+    serialized = api_module._serialize_chunk(fake_chunk, redact_emails=False)
+    for secret in ("900-11-4821", "555-0101", fake_aq, "021000021", "000492817364"):
+        assert secret not in serialized["text"], f"Chunk snippet leaked {secret}"
+    for preserved in ("EMP-1001", "$295,000", "m.chen@novatech.example"):
+        assert preserved in serialized["text"], f"Chunk snippet over-redacted {preserved}"
+
+    serialized_no_email = api_module._serialize_chunk(fake_chunk, redact_emails=True)
+    assert "m.chen@novatech.example" not in serialized_no_email["text"]
+    assert "[REDACTED_EMAIL]" in serialized_no_email["text"]
+    print("[PASS] 21. Chunk snippet PII & secret redaction verified (retrieved_chunks / verified_sources)")
+
+
+def test_reindex_respects_quarantine() -> None:
+    """Verify reindex_document() and /api/documents/manage/reindex refuse pending/rejected docs."""
+    from ingest import reindex_document, save_approval_entry
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        tmp_data = Path(tmp) / "data"
+        tmp_chroma = Path(tmp) / "chroma"
+        tmp_data.mkdir(parents=True, exist_ok=True)
+
+        pending_file = tmp_data / "employee_pending_notes.md"
+        pending_file.write_text("# Pending\nUnapproved upload.\n", encoding="utf-8")
+        save_approval_entry(pending_file.name, "pending", risk_level="high", findings=["ignore_instructions"], data_dir=tmp_data)
+
+        rejected_file = tmp_data / "employee_rejected_notes.md"
+        rejected_file.write_text("# Rejected\nPoisoned upload.\n", encoding="utf-8")
+        save_approval_entry(rejected_file.name, "rejected", risk_level="high", findings=["role_escalation"], data_dir=tmp_data)
+
+        for target in (pending_file.name, rejected_file.name):
+            try:
+                reindex_document(
+                    target,
+                    data_dir=tmp_data,
+                    chroma_dir=tmp_chroma,
+                    embed_fn=lambda texts, task_type="RETRIEVAL_DOCUMENT": [[0.1] * 8 for _ in texts],
+                )
+                raise AssertionError(f"reindex_document should have refused {target}")
+            except ValueError as exc:
+                assert "Approve the document first" in str(exc)
+
+        # Also verify the REST API route returns HTTP 400 (never silently indexes)
+        temp_store = AuthStore(db_path=Path(tmp) / "test_auth.db")
+        temp_audit = AuditStore(db_path=Path(tmp) / "test_audit.db")
+        with patch.object(api_module, "AUTH_STORE", temp_store), \
+             patch.object(api_module, "AUDIT_STORE", temp_audit), \
+             patch.object(api_module, "DATA_DIR", tmp_data), \
+             patch.object(api_module, "CHROMA_DIR", tmp_chroma), \
+             patch.object(api_module, "_api_key_configured", return_value=True), \
+             patch.dict(os.environ, {"DEMO_MODE": "true", "DEMO_USER_PASSWORD": "TestPass!234"}):
+            api_module._RATE_BUCKETS.clear()
+            temp_store.seed_demo_users()
+            client = TestClient(api_module.app)
+            adm_tok = client.post(
+                "/api/auth/login",
+                json={"email": "m.chen@novatech.example", "password": "TestPass!234"},
+            ).json()["token"]
+            resp = client.post(
+                "/api/documents/manage/reindex",
+                headers={"Authorization": f"Bearer {adm_tok}"},
+                json={"filename": pending_file.name},
+            )
+            assert resp.status_code == 400, f"Expected 400 re-indexing pending doc, got {resp.status_code}: {resp.text}"
+            api_module._RATE_BUCKETS.clear()
+    print("[PASS] 22. Re-index strictly refuses pending & rejected documents (unit + API 400)")
+
+
 def main() -> None:
     test_upload_validation()
     test_upload_manifest_and_non_overwrite()
@@ -397,7 +487,9 @@ def main() -> None:
     test_auth_and_api_hardening()
     test_streamlit_html_escaping()
     test_poisoning_quarantine_and_approval()
-    print("\n[PASS] All Phase 5 security & auth regression tests passed (18/18)!")
+    test_chunk_redaction()
+    test_reindex_respects_quarantine()
+    print("\n[PASS] All Phase 5 security & auth regression tests passed (20/20)!")
 
 
 if __name__ == "__main__":
