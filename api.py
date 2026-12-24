@@ -52,8 +52,21 @@ from ingest import (
     update_document_role,
     validate_upload_bytes,
 )
-from rag import DEFAULT_LLM_MODEL, SYSTEM_INSTRUCTION, _build_user_prompt, gemini_generate
-from retriever import DEFAULT_MAX_DISTANCE, DEFAULT_TOP_K, RBACRetriever, ROLE_TO_FLAG, VALID_ROLES
+from rag import (
+    DEFAULT_LLM_MODEL,
+    SYSTEM_INSTRUCTION,
+    _build_user_prompt,
+    gemini_generate,
+    rewrite_query_for_retrieval,
+)
+from retriever import (
+    DEFAULT_FALLBACK_MAX_DISTANCE,
+    DEFAULT_MAX_DISTANCE,
+    DEFAULT_TOP_K,
+    RBACRetriever,
+    ROLE_TO_FLAG,
+    VALID_ROLES,
+)
 
 load_dotenv()
 
@@ -608,7 +621,14 @@ async def list_documents(request: Request) -> JSONResponse:
     if err_resp is not None or user is None:
         return err_resp
     # ALWAYS use server-verified session role (ignores any ?role= query param).
+    # Repository listing is strictly Admin-only so non-admins cannot enumerate
+    # uploaded documents, counts, or clearance tiers.
     active_role = user["role"]
+    if active_role != "admin":
+        return JSONResponse(
+            {"error": "Admin clearance required to view the document repository."},
+            status_code=403,
+        )
 
     _, chunks_by_file, _ = _get_index_metadata_summary()
     docs = []
@@ -618,46 +638,29 @@ async def list_documents(request: Request) -> JSONResponse:
                 continue
             doc_role = infer_access_role(path)
             chunk_count = chunks_by_file.get(path.name, 0)
-            accessible = _is_role_allowed(doc_role, active_role)
             stat = path.stat()
-            if accessible or active_role == "admin":
-                docs.append(
-                    {
-                        "filename": path.name,
-                        "file_type": path.suffix.lower().lstrip(".").upper(),
-                        "size_bytes": stat.st_size,
-                        "size_kb": round(stat.st_size / 1024, 1),
-                        "access_role": doc_role,
-                        "access_level": ROLE_PROFILES[doc_role]["label"],
-                        "clearance": ROLE_PROFILES[doc_role]["clearance"],
-                        "status": "Indexed" if chunk_count > 0 else "Pending Index",
-                        "chunk_count": chunk_count,
-                        "accessible": accessible,
-                        "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-                    }
-                )
-            else:
-                docs.append(
-                    {
-                        "filename": "Restricted Document",
-                        "file_type": "LOCKED",
-                        "size_kb": 0,
-                        "access_role": doc_role,
-                        "access_level": ROLE_PROFILES[doc_role]["label"],
-                        "clearance": ROLE_PROFILES[doc_role]["clearance"],
-                        "status": "Restricted",
-                        "chunk_count": 0,
-                        "accessible": False,
-                    }
-                )
+            docs.append(
+                {
+                    "filename": path.name,
+                    "file_type": path.suffix.lower().lstrip(".").upper(),
+                    "size_bytes": stat.st_size,
+                    "size_kb": round(stat.st_size / 1024, 1),
+                    "access_role": doc_role,
+                    "access_level": ROLE_PROFILES[doc_role]["label"],
+                    "clearance": ROLE_PROFILES[doc_role]["clearance"],
+                    "status": "Indexed" if chunk_count > 0 else "Pending Index",
+                    "chunk_count": chunk_count,
+                    "accessible": True,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                }
+            )
 
-    accessible_count = sum(1 for d in docs if d["accessible"])
     return JSONResponse(
         {
             "role": active_role,
             "total_documents": len(docs),
-            "accessible_count": accessible_count,
-            "restricted_count": len(docs) - accessible_count,
+            "accessible_count": len(docs),
+            "restricted_count": 0,
             "documents": docs,
         }
     )
@@ -947,10 +950,26 @@ async def chat(request: Request) -> JSONResponse:
             }
         )
 
-    # Stage 2: RBAC-filtered ChromaDB vector retrieval.
+    # Stage 2: RBAC-filtered ChromaDB hybrid retrieval (includes fuzzy typo tolerance).
     t_r = time.perf_counter()
+    used_fallback = False
+    rewritten_query: str | None = None
     try:
         chunks = retriever.retrieve(query=query, role=role, top_k=top_k, mode=search_mode)
+        # On miss only: spell-correct / normalize the raw query via Gemini and retry
+        # once with a relaxed semantic cutoff strictly inside the RBAC-permitted pool.
+        if not chunks and DEFAULT_MAX_DISTANCE < DEFAULT_FALLBACK_MAX_DISTANCE:
+            candidate_q = rewrite_query_for_retrieval(query)
+            if candidate_q and candidate_q.strip().lower() != query.strip().lower():
+                rewritten_query = candidate_q
+            chunks = retriever.retrieve(
+                query=candidate_q,
+                role=role,
+                top_k=top_k,
+                max_distance=DEFAULT_FALLBACK_MAX_DISTANCE,
+                mode=search_mode,
+            )
+            used_fallback = bool(chunks)
     except Exception:
         logger.exception("Vector retrieval failed for role=%s", role)
         return JSONResponse({"error": "Retrieval failed due to an internal error."}, status_code=500)
@@ -968,14 +987,16 @@ async def chat(request: Request) -> JSONResponse:
                 required_clearance = "HR or Admin"
 
         total_ms = round((time.perf_counter() - t_start) * 1000, 1)
-        answer_text = (
-            f"Access restricted or no permitted documents available for role **{ROLE_PROFILES[role]['label']}**."
-            + (
-                f" This topic may require **{required_clearance}** clearance."
-                if required_clearance
-                else ""
+        if required_clearance:
+            answer_text = (
+                f"Access restricted for role **{ROLE_PROFILES[role]['label']}**. "
+                f"This topic may require **{required_clearance}** clearance."
             )
-        )
+        else:
+            answer_text = (
+                f"No relevant information was found in documents permitted for role "
+                f"**{ROLE_PROFILES[role]['label']}**. Try rephrasing your question or checking spelling."
+            )
         payload = {
             "status": "NO PERMITTED DATA",
             "answer": answer_text,
@@ -1048,21 +1069,45 @@ async def chat(request: Request) -> JSONResponse:
     out_guard = redact_output(cit.cleaned_answer, redact_emails=redact_emails)
     out_ms = round((time.perf_counter() - t_o) * 1000, 1)
 
+    # Classify grounded refusals accurately (matches rag.py so paraphrased/fallback
+    # misses never report ALLOWED when permitted documents didn't answer the question).
+    no_data_phrase = "the permitted documents available to your role do not contain that information"
+    is_grounded_refusal = (
+        no_data_phrase in out_guard.sanitized_text.lower() and not cit.valid_citations
+    )
+    final_status = "NO PERMITTED DATA" if is_grounded_refusal else "ALLOWED"
+
+    required_clearance = None
+    if is_grounded_refusal:
+        lower_q = query.lower()
+        if any(k in lower_q for k in ("bonus", "ebitda", "revenue", "wire", "treasury", "payroll", "budget")):
+            if not _is_role_allowed("finance", role):
+                required_clearance = "Finance or Admin"
+        elif any(k in lower_q for k in ("salary", "ssn", "compensation", "pip", "review", "directory")):
+            if not _is_role_allowed("hr", role):
+                required_clearance = "HR or Admin"
+
     total_ms = round((time.perf_counter() - t_start) * 1000, 1)
     redactions_payload = [{"category": e.category, "count": e.count} for e in out_guard.redactions]
+    if used_fallback and rewritten_query:
+        retrieval_detail = f"{len(chunks)} retrieved (rewritten: '{rewritten_query[:40]}') / {filtered_out_pool} filtered"
+    elif used_fallback:
+        retrieval_detail = f"{len(chunks)} retrieved (relaxed match) / {filtered_out_pool} filtered"
+    else:
+        retrieval_detail = f"{len(chunks)} retrieved / {filtered_out_pool} filtered"
 
     payload = {
-        "status": "ALLOWED",
+        "status": final_status,
         "answer": out_guard.sanitized_text,
         "role": role,
         "query": query,
         "timestamp": timestamp,
-        "retrieved_chunks": [_serialize_chunk(c) for c in chunks],
-        "verified_sources": [_serialize_chunk(c) for c in cit.verified_sources],
+        "retrieved_chunks": [] if is_grounded_refusal else [_serialize_chunk(c) for c in chunks],
+        "verified_sources": [] if is_grounded_refusal else [_serialize_chunk(c) for c in cit.verified_sources],
         "valid_citations": cit.valid_citations,
         "invalid_citations": cit.invalid_citations,
-        "citation_warning": cit.warning,
-        "required_clearance": None,
+        "citation_warning": None if is_grounded_refusal else cit.warning,
+        "required_clearance": required_clearance,
         "input_guardrail": {
             "allowed": True,
             "reason": in_guard.reason,
@@ -1083,9 +1128,9 @@ async def chat(request: Request) -> JSONResponse:
             "filtered_by_tier": filtered_by_tier,
             "stages": [
                 {"name": "Input Guardrail", "status": "passed", "latency_ms": guardrail_ms, "detail": in_guard.classifier_note or "Passed"},
-                {"name": "RBAC Vector Search", "status": "passed", "latency_ms": retrieval_ms, "detail": f"{len(chunks)} retrieved / {filtered_out_pool} filtered"},
+                {"name": "RBAC Vector Search", "status": "blocked" if is_grounded_refusal else "passed", "latency_ms": retrieval_ms, "detail": retrieval_detail},
                 {"name": "Gemini Synthesis", "status": "passed", "latency_ms": llm_ms, "detail": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)},
-                {"name": "Citation Verifier", "status": "passed" if cit.all_valid else "warn", "latency_ms": cit_ms, "detail": f"{len(cit.valid_citations)} valid, {len(cit.invalid_citations)} stripped"},
+                {"name": "Citation Verifier", "status": "skipped" if is_grounded_refusal else ("passed" if cit.all_valid else "warn"), "latency_ms": cit_ms, "detail": "No relevant facts in permitted chunks" if is_grounded_refusal else f"{len(cit.valid_citations)} valid, {len(cit.invalid_citations)} stripped"},
                 {"name": "Output Redactor", "status": "warn" if out_guard.was_redacted else "passed", "latency_ms": out_ms, "detail": f"{out_guard.total_redactions} redacted"},
             ],
             "total_latency_ms": total_ms,

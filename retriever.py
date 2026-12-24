@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import difflib
 import math
 import os
 import re
@@ -37,10 +38,13 @@ VALID_ROLES = ("employee", "hr", "finance", "admin")
 ROLE_TO_FLAG: dict[str, str] = {role: f"role_{role}" for role in VALID_ROLES}
 DEFAULT_TOP_K = 5
 DEFAULT_MAX_DISTANCE = float(os.getenv("RETRIEVER_MAX_DISTANCE", "0.34"))
+DEFAULT_FALLBACK_MAX_DISTANCE = float(os.getenv("RETRIEVER_FALLBACK_MAX_DISTANCE", "0.46"))
 DEFAULT_RETRIEVER_MODE = os.getenv("RETRIEVER_MODE", "hybrid").strip().lower()
 RRF_K = 60
 BM25_K1 = 1.5
 BM25_B = 0.75
+FUZZY_CUTOFF = 0.76
+FUZZY_MIN_LEN = 4
 
 # Common English stopwords skipped during BM25 tokenization so filler words
 # like "what", "is", "the" never create false keyword matches on restricted queries.
@@ -95,13 +99,48 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
-def _bm25_rank(query_tokens: list[str], docs: list[str]) -> list[float]:
+def _expand_fuzzy_query_tokens(
+    query_tokens: list[str],
+    permitted_vocab: set[str],
+) -> tuple[list[str], set[str]]:
+    """Correct typos using only the vocabulary of already RBAC-permitted chunks.
+
+    Returns `(expanded_tokens, matched_vocab_terms)` where `matched_vocab_terms`
+    are exact or fuzzy-corrected tokens that actually exist in `permitted_vocab`.
+    Unauthorized documents are NEVER inspected for spelling suggestions.
+    """
+    if not query_tokens or not permitted_vocab:
+        return list(query_tokens), set()
+
+    vocab_list = sorted(t for t in permitted_vocab if len(t) >= FUZZY_MIN_LEN)
+    expanded: list[str] = []
+    matched: set[str] = set()
+    for tok in query_tokens:
+        expanded.append(tok)
+        if tok in permitted_vocab:
+            matched.add(tok)
+            continue
+        if len(tok) >= FUZZY_MIN_LEN and not _CODE_TOKEN_RE.match(tok):
+            close = difflib.get_close_matches(tok, vocab_list, n=1, cutoff=FUZZY_CUTOFF)
+            if close:
+                corrected = close[0]
+                expanded.append(corrected)
+                matched.add(corrected)
+    return expanded, matched
+
+
+def _bm25_rank(
+    query_tokens: list[str],
+    docs: list[str],
+    doc_tokens_list: list[list[str]] | None = None,
+) -> list[float]:
     """Compute BM25Okapi scores for `query_tokens` over a list of permitted docs."""
     n_docs = len(docs)
     if n_docs == 0 or not query_tokens:
         return [0.0] * n_docs
 
-    doc_tokens_list = [tokenize(d) for d in docs]
+    if doc_tokens_list is None:
+        doc_tokens_list = [tokenize(d) for d in docs]
     doc_freqs: Counter[str] = Counter()
     tf_list: list[Counter[str]] = []
     lengths: list[int] = []
@@ -266,24 +305,37 @@ class RBACRetriever:
         query_tokens = tokenize(cleaned_query)
         code_tokens = {t for t in query_tokens if _CODE_TOKEN_RE.match(t)}
         has_exact_code = bool(code_tokens)
-        bm25_scores_list = _bm25_rank(query_tokens, [doc for _, doc, _ in safe_pool])
+
+        # Pre-tokenize permitted pool once so we can build a safe vocabulary for
+        # typo tolerance (fuzzy matching never touches unauthorized chunks).
+        pool_docs = [doc for _, doc, _ in safe_pool]
+        pool_doc_tokens = [tokenize(doc) for doc in pool_docs]
+        permitted_vocab = {tok for toks in pool_doc_tokens for tok in toks}
+        expanded_query_tokens, _ = _expand_fuzzy_query_tokens(query_tokens, permitted_vocab)
+
+        bm25_scores_list = _bm25_rank(expanded_query_tokens, pool_docs, pool_doc_tokens)
         bm25_score_map: dict[str, float] = {
             cid: score for (cid, _, _), score in zip(safe_pool, bm25_scores_list)
         }
+        expanded_query_set = set(expanded_query_tokens)
 
         # BM25 boosts/re-ranks chunks that passed the semantic distance threshold.
-        # BM25-only chunks outside `max_distance` are admitted ONLY when they match
-        # an exact identifier code from the query (e.g., EMP-1004), preventing
-        # generic word overlap on restricted queries from causing false positives.
+        # Outside `max_distance`, a BM25-only hit is admitted when:
+        #   - it matches an exact identifier code from the query (e.g., EMP-1004), OR
+        #   - it has a strong exact/fuzzy-corrected keyword match (`score >= 1.8`)
+        #     against a permitted chunk (helps typos like "architcture" -> "architecture"
+        #     or short queries like "what is architecture" on uploaded docs).
         bm25_qualified: list[tuple[str, float]] = []
-        for cid, score in bm25_score_map.items():
+        for (cid, doc_text, _), doc_toks in zip(safe_pool, pool_doc_tokens):
+            score = bm25_score_map.get(cid, 0.0)
             if cid in vec_hits:
                 if score >= 0.5:
                     bm25_qualified.append((cid, score))
             elif has_exact_code and score > 0:
-                doc_text, _ = pool_by_id[cid]
-                if code_tokens & set(tokenize(doc_text)):
+                if code_tokens & set(doc_toks):
                     bm25_qualified.append((cid, score))
+            elif score >= 1.8 and (expanded_query_set & set(doc_toks)):
+                bm25_qualified.append((cid, score))
             elif threshold is None and score >= 1.8:
                 bm25_qualified.append((cid, score))
         bm25_qualified.sort(key=lambda pair: pair[1], reverse=True)

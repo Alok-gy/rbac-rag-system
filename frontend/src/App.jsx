@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import TopNavBar from './components/TopNavBar'
-import GovernanceSidebar from './components/GovernanceSidebar'
+import DocumentsManagementView from './components/DocumentsManagementView'
+import UploadDocumentModal from './components/UploadDocumentModal'
 import ChatWorkspace from './components/ChatWorkspace'
 import AuditInspectorDrawer from './components/AuditInspectorDrawer'
 import LoginScreen from './components/LoginScreen'
@@ -28,8 +29,8 @@ export default function App() {
   const [selectedMessageId, setSelectedMessageId] = useState(null)
   const [highlightedSourceId, setHighlightedSourceId] = useState(null)
 
-  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth >= 1024)
   const [inspectorOpen, setInspectorOpen] = useState(() => window.innerWidth >= 1280)
+  const [uploadModalOpen, setUploadModalOpen] = useState(false)
   const [activeView, setActiveView] = useState('chat')
 
   const [useLlmGuardrail, setUseLlmGuardrail] = useState(true)
@@ -71,15 +72,16 @@ export default function App() {
   }, [])
 
   const refreshMetadata = useCallback(async () => {
+    setLoadingDocs(true)
     try {
-      const [h, d, a] = await Promise.all([
-        fetchHealth(),
-        fetchDocuments(),
-        fetchAuditLog(),
-      ])
+      const tasks = [fetchHealth(), fetchAuditLog()]
+      if (user?.role === 'admin') {
+        tasks.push(fetchDocuments())
+      }
+      const [h, a, d] = await Promise.all(tasks)
       setHealth(h)
-      setDocumentsData(d)
       setAuditEntries(a.entries || [])
+      if (d) setDocumentsData(d)
       setBackendError(null)
     } catch (err) {
       if (err.status === 401) {
@@ -91,22 +93,22 @@ export default function App() {
     } finally {
       setLoadingDocs(false)
     }
-  }, [])
+  }, [user])
 
   useEffect(() => {
     if (!user) return
     let active = true
     ;(async () => {
       try {
-        const [h, d, a] = await Promise.all([
-          fetchHealth(),
-          fetchDocuments(),
-          fetchAuditLog(),
-        ])
+        const tasks = [fetchHealth(), fetchAuditLog()]
+        if (user.role === 'admin') {
+          tasks.push(fetchDocuments())
+        }
+        const [h, a, d] = await Promise.all(tasks)
         if (!active) return
         setHealth(h)
-        setDocumentsData(d)
         setAuditEntries(a.entries || [])
+        if (d) setDocumentsData(d)
         setBackendError(null)
       } catch (err) {
         if (!active) return
@@ -233,10 +235,9 @@ export default function App() {
       <TopNavBar
         user={user}
         health={health}
-        sidebarOpen={sidebarOpen}
-        onToggleSidebar={() => setSidebarOpen((v) => !v)}
         inspectorOpen={inspectorOpen}
         onToggleInspector={() => setInspectorOpen((v) => !v)}
+        onOpenUploadModal={() => setUploadModalOpen(true)}
         onLogout={handleLogout}
         activeView={activeView}
         onChangeView={setActiveView}
@@ -249,16 +250,14 @@ export default function App() {
       )}
 
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
-        <GovernanceSidebar
-          open={sidebarOpen}
-          activeRole={activeRole}
-          documentsData={documentsData}
-          loadingDocs={loadingDocs}
-          apiKeyConfigured={Boolean(health?.api_key_configured)}
-          onUploaded={refreshMetadata}
-        />
-
-        {activeView === 'analytics' && activeRole === 'admin' ? (
+        {activeView === 'documents' && activeRole === 'admin' ? (
+          <DocumentsManagementView
+            documentsData={documentsData}
+            loadingDocs={loadingDocs}
+            apiKeyConfigured={Boolean(health?.api_key_configured)}
+            onRefresh={refreshMetadata}
+          />
+        ) : activeView === 'analytics' && activeRole === 'admin' ? (
           <SecurityAnalyticsView />
         ) : (
           <>
@@ -297,6 +296,16 @@ export default function App() {
           </>
         )}
       </div>
+
+      {activeRole !== 'admin' && (
+        <UploadDocumentModal
+          open={uploadModalOpen}
+          onClose={() => setUploadModalOpen(false)}
+          activeRole={activeRole}
+          apiKeyConfigured={Boolean(health?.api_key_configured)}
+          onUploaded={refreshMetadata}
+        />
+      )}
     </div>
   )
 }

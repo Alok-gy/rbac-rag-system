@@ -170,11 +170,13 @@ def test_auth_and_api_hardening() -> None:
             )
             assert bad_login.status_code == 401
 
-            # 10. Server ignores client-supplied role='admin' for authenticated employee
-            docs_spoof = client.get("/api/documents?role=admin", headers=emp_headers).json()
-            assert docs_spoof["role"] == "employee"
-            assert docs_spoof["restricted_count"] >= 4
-            assert all(d["access_role"] == "employee" for d in docs_spoof["documents"] if d["accessible"])
+            # 10. Server ignores client-supplied role='admin' for authenticated employee;
+            # document repository listing is strictly Admin-only (HTTP 403 prevents metadata leaks).
+            docs_spoof = client.get("/api/documents?role=admin", headers=emp_headers)
+            assert docs_spoof.status_code == 403, f"Expected 403 for non-admin /api/documents, got {docs_spoof.status_code}"
+            adm_docs = client.get("/api/documents", headers=adm_headers)
+            assert adm_docs.status_code == 200 and adm_docs.json()["role"] == "admin"
+            assert adm_docs.json()["total_documents"] >= 1
             chat_spoof = client.post(
                 "/api/chat",
                 headers=emp_headers,

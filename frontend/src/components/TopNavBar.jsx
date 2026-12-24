@@ -1,13 +1,12 @@
-import { PanelLeft, PanelRight, ShieldCheck, LogOut, BarChart3, MessageSquare } from 'lucide-react'
+import { PanelRight, ShieldCheck, LogOut, BarChart3, MessageSquare, FolderLock, UploadCloud } from 'lucide-react'
 import { getRoleStyle } from '../lib/rbacTheme'
 
 export default function TopNavBar({
   user,
   health,
-  sidebarOpen,
-  onToggleSidebar,
   inspectorOpen,
   onToggleInspector,
+  onOpenUploadModal,
   onLogout,
   activeView,
   onChangeView,
@@ -18,21 +17,8 @@ export default function TopNavBar({
 
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between border-b border-zinc-800/90 bg-[#09090B]/95 px-3 backdrop-blur-md sm:px-4">
-      {/* Left: Brand & Sidebar Toggle */}
+      {/* Left: Brand */}
       <div className="flex items-center gap-2.5">
-        <button
-          onClick={onToggleSidebar}
-          className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
-            sidebarOpen
-              ? 'border-zinc-700 bg-zinc-800/80 text-zinc-100'
-              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-          }`}
-          title="Toggle Document Governance Sidebar"
-          aria-label="Toggle Document Governance Sidebar"
-        >
-          <PanelLeft className="h-4 w-4" />
-        </button>
-
         <div className="flex items-center gap-2.5">
           <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-indigo-400 shadow-inner">
             <ShieldCheck className="h-4.5 w-4.5" />
@@ -62,7 +48,7 @@ export default function TopNavBar({
 
       {/* Right: Admin Analytics Toggle + Verified Identity + Sign Out */}
       <div className="flex items-center gap-2 sm:gap-3">
-        {isAdmin && (
+        {isAdmin ? (
           <div className="flex items-center rounded-lg border border-zinc-800 bg-[#18181B] p-0.5">
             <button
               onClick={() => onChangeView('chat')}
@@ -76,6 +62,17 @@ export default function TopNavBar({
               <span className="hidden sm:inline">Chat</span>
             </button>
             <button
+              onClick={() => onChangeView('documents')}
+              className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                activeView === 'documents'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <FolderLock className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Documents</span>
+            </button>
+            <button
               onClick={() => onChangeView('analytics')}
               className={`flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
                 activeView === 'analytics'
@@ -87,6 +84,15 @@ export default function TopNavBar({
               <span className="hidden sm:inline">Analytics</span>
             </button>
           </div>
+        ) : (
+          <button
+            onClick={onOpenUploadModal}
+            className="flex h-8 items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 text-xs font-medium text-zinc-300 transition-colors hover:border-indigo-500/40 hover:bg-indigo-500/10 hover:text-indigo-200"
+            title="Upload a document for your role"
+          >
+            <UploadCloud className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Upload</span>
+          </button>
         )}
         <div
           className={`hidden items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold tracking-wide md:flex ${roleStyle.badge}`}
@@ -123,18 +129,20 @@ export default function TopNavBar({
           <span className="hidden lg:inline">Sign Out</span>
         </button>
 
-        <button
-          onClick={onToggleInspector}
-          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
-            inspectorOpen
-              ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300'
-              : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
-          }`}
-          title="Toggle RBAC Audit & Retrieval Inspector"
-        >
-          <PanelRight className="h-4 w-4" />
-          <span className="hidden lg:inline">Inspector</span>
-        </button>
+        {activeView === 'chat' && (
+          <button
+            onClick={onToggleInspector}
+            className={`flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors ${
+              inspectorOpen
+                ? 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300'
+                : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+            }`}
+            title="Toggle RBAC Audit & Retrieval Inspector"
+          >
+            <PanelRight className="h-4 w-4" />
+            <span className="hidden lg:inline">Inspector</span>
+          </button>
+        )}
       </div>
     </header>
   )
