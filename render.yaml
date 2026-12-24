@@ -18,9 +18,9 @@ services:
       - key: RETRIEVER_MAX_DISTANCE
         value: "0.34"
       - key: DEMO_MODE
-        value: "true"
-      - key: FAIL_CLOSED_GUARDRAIL
         value: "false"
+      - key: FAIL_CLOSED_GUARDRAIL
+        value: "true"
       - key: CORS_ORIGINS
         sync: false
       - key: AUTO_INGEST

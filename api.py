@@ -32,7 +32,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from audit import AUDIT_DB_PATH, AuditStore
-from auth import AUTH_DB_PATH, AuthStore, SESSION_COOKIE_NAME
+from auth import AUTH_DB_PATH, AuthStore, SESSION_COOKIE_NAME, SESSION_TTL_HOURS
 from citations import format_context_block, verify_citations
 from guardrails import check_input, redact_output
 from ingest import (
@@ -58,11 +58,13 @@ from retriever import DEFAULT_MAX_DISTANCE, DEFAULT_TOP_K, RBACRetriever, ROLE_T
 load_dotenv()
 
 logger = logging.getLogger(__name__)
-DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+DEMO_MODE = os.getenv("DEMO_MODE", "false").strip().lower() == "true"
 RATE_LIMIT_CHAT_PER_MIN = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "20"))
 RATE_LIMIT_UPLOAD_PER_MIN = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", "5"))
 RATE_LIMIT_AUTH_PER_MIN = int(os.getenv("RATE_LIMIT_AUTH_PER_MIN", "10"))
+RATE_LIMIT_REINDEX_PER_MIN = int(os.getenv("RATE_LIMIT_REINDEX_PER_MIN", "5"))
 _RATE_BUCKETS: dict[tuple[str, str], deque[float]] = defaultdict(deque)
+_LAST_RATE_PRUNE = 0.0
 AUTH_STORE = AuthStore(db_path=AUTH_DB_PATH)
 
 ROLE_PROFILES: dict[str, dict] = {
@@ -122,7 +124,7 @@ def _api_key_configured() -> bool:
 
 
 def _demo_mode_enabled() -> bool:
-    return os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+    return os.getenv("DEMO_MODE", "false").strip().lower() == "true"
 
 
 def _extract_token(request: Request) -> str | None:
@@ -158,14 +160,15 @@ def _enrich_user(user: dict) -> dict:
 
 
 def _set_session_cookie(response: JSONResponse, token: str) -> None:
-    is_https = os.getenv("COOKIE_SECURE", "false").strip().lower() == "true"
+    default_secure = "false" if _demo_mode_enabled() else "true"
+    is_https = os.getenv("COOKIE_SECURE", default_secure).strip().lower() == "true"
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
         secure=is_https,
-        max_age=24 * 3600,
+        max_age=SESSION_TTL_HOURS * 3600,
         path="/",
     )
 
@@ -176,14 +179,29 @@ def _ensure_demo_users_seeded() -> None:
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Attach standard defensive HTTP security headers to all API responses."""
+    """Attach standard defensive HTTP security headers and enforce Origin CSRF checks."""
 
     async def dispatch(self, request: Request, call_next):
+        # For cookie-authenticated unsafe methods, reject cross-origin requests not in _CORS_ORIGINS.
+        if (
+            request.method in {"POST", "PUT", "PATCH", "DELETE"}
+            and request.cookies.get(SESSION_COOKIE_NAME)
+            and not request.headers.get("authorization")
+        ):
+            origin = request.headers.get("origin")
+            if origin and origin.rstrip("/") not in {o.rstrip("/") for o in _CORS_ORIGINS}:
+                return JSONResponse(
+                    {"error": "Cross-origin state-changing request rejected (CSRF protection)."},
+                    status_code=403,
+                )
+
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["Cache-Control"] = "no-store"
+        if not _demo_mode_enabled():
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         return response
 
 
@@ -191,12 +209,15 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
     """Lightweight sliding-window per-IP rate limiter for cost/DoS protection."""
 
     async def dispatch(self, request: Request, call_next):
+        global _LAST_RATE_PRUNE
         path = request.url.path
         limit = 0
         if path == "/api/chat" and request.method == "POST":
             limit = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", str(RATE_LIMIT_CHAT_PER_MIN)))
         elif path == "/api/documents/upload" and request.method == "POST":
             limit = int(os.getenv("RATE_LIMIT_UPLOAD_PER_MIN", str(RATE_LIMIT_UPLOAD_PER_MIN)))
+        elif path == "/api/documents/manage/reindex" and request.method == "POST":
+            limit = int(os.getenv("RATE_LIMIT_REINDEX_PER_MIN", str(RATE_LIMIT_REINDEX_PER_MIN)))
         elif path in {
             "/api/auth/login",
             "/api/auth/register",
@@ -208,15 +229,25 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
         if limit > 0:
             client_ip = request.client.host if request.client else "unknown"
-            bucket = _RATE_BUCKETS[(client_ip, path)]
             now = time.monotonic()
             cutoff = now - 60.0
+            # Periodically evict stale IP buckets to prevent unbounded memory growth.
+            if now - _LAST_RATE_PRUNE > 60.0 or len(_RATE_BUCKETS) > 1000:
+                stale_keys = [
+                    k for k, dq in _RATE_BUCKETS.items() if not dq or dq[-1] < cutoff
+                ]
+                for k in stale_keys:
+                    _RATE_BUCKETS.pop(k, None)
+                _LAST_RATE_PRUNE = now
+
+            bucket = _RATE_BUCKETS[(client_ip, path)]
             while bucket and bucket[0] < cutoff:
                 bucket.popleft()
             if len(bucket) >= limit:
                 return JSONResponse(
                     {"error": f"Rate limit exceeded ({limit} requests/min). Please retry shortly."},
                     status_code=429,
+                    headers={"Retry-After": "60"},
                 )
             bucket.append(now)
 
@@ -228,8 +259,9 @@ def _get_retriever_or_none() -> tuple[RBACRetriever | None, str | None]:
         return None, "ChromaDB index not initialized yet. Run `ingest.py` after setting GEMINI_API_KEY."
     try:
         return RBACRetriever(chroma_dir=CHROMA_DIR, collection_name=COLLECTION_NAME), None
-    except Exception as exc:
-        return None, f"ChromaDB collection unavailable: {exc}"
+    except Exception:
+        logger.exception("ChromaDB collection unavailable")
+        return None, "ChromaDB collection is temporarily unavailable. Check server logs."
 
 
 def _get_index_metadata_summary() -> tuple[int, dict[str, int], dict[str, int]]:
@@ -292,25 +324,36 @@ def _record_audit_entry(entry: dict) -> None:
 
 
 async def health(request: Request) -> JSONResponse:
-    total, _, by_level = _get_index_metadata_summary()
-    return JSONResponse(
-        {
-            "status": "ok",
-            "api_key_configured": _api_key_configured(),
-            "chroma_indexed": total > 0,
-            "total_chunks": total,
-            "chunks_by_level": by_level,
-            "llm_model": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip(),
-            "embedding_model": os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_EMBED_MODEL).strip(),
-            "max_distance": DEFAULT_MAX_DISTANCE,
-            "langsmith_tracing": os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
-            "demo_mode": _demo_mode_enabled(),
-            "google_client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip(),
-            "google_oauth_configured": bool(os.getenv("GOOGLE_CLIENT_ID", "").strip()),
-            "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
-            "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
-        }
-    )
+    """Return minimal public health info; include index/model details only for authenticated users."""
+    user = AUTH_STORE.get_user_by_token(_extract_token(request))
+    payload: dict = {
+        "status": "ok",
+        "demo_mode": _demo_mode_enabled(),
+        "google_client_id": os.getenv("GOOGLE_CLIENT_ID", "").strip(),
+        "google_oauth_configured": bool(os.getenv("GOOGLE_CLIENT_ID", "").strip()),
+    }
+    if user is not None:
+        total, _, by_level = _get_index_metadata_summary()
+        payload.update(
+            {
+                "api_key_configured": _api_key_configured(),
+                "chroma_indexed": total > 0,
+                "total_chunks": total,
+                "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
+                "supported_extensions": sorted(SUPPORTED_EXTENSIONS),
+            }
+        )
+        if user["role"] == "admin":
+            payload.update(
+                {
+                    "chunks_by_level": by_level,
+                    "llm_model": os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip(),
+                    "embedding_model": os.getenv("GEMINI_EMBEDDING_MODEL", DEFAULT_EMBED_MODEL).strip(),
+                    "max_distance": DEFAULT_MAX_DISTANCE,
+                    "langsmith_tracing": os.getenv("LANGSMITH_TRACING", "false").lower() == "true",
+                }
+            )
+    return JSONResponse(payload)
 
 
 async def auth_demo_accounts(request: Request) -> JSONResponse:
@@ -577,21 +620,36 @@ async def list_documents(request: Request) -> JSONResponse:
             chunk_count = chunks_by_file.get(path.name, 0)
             accessible = _is_role_allowed(doc_role, active_role)
             stat = path.stat()
-            docs.append(
-                {
-                    "filename": path.name,
-                    "file_type": path.suffix.lower().lstrip(".").upper(),
-                    "size_bytes": stat.st_size,
-                    "size_kb": round(stat.st_size / 1024, 1),
-                    "access_role": doc_role,
-                    "access_level": ROLE_PROFILES[doc_role]["label"],
-                    "clearance": ROLE_PROFILES[doc_role]["clearance"],
-                    "status": "Indexed" if chunk_count > 0 else "Pending Index",
-                    "chunk_count": chunk_count,
-                    "accessible": accessible,
-                    "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
-                }
-            )
+            if accessible or active_role == "admin":
+                docs.append(
+                    {
+                        "filename": path.name,
+                        "file_type": path.suffix.lower().lstrip(".").upper(),
+                        "size_bytes": stat.st_size,
+                        "size_kb": round(stat.st_size / 1024, 1),
+                        "access_role": doc_role,
+                        "access_level": ROLE_PROFILES[doc_role]["label"],
+                        "clearance": ROLE_PROFILES[doc_role]["clearance"],
+                        "status": "Indexed" if chunk_count > 0 else "Pending Index",
+                        "chunk_count": chunk_count,
+                        "accessible": accessible,
+                        "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                    }
+                )
+            else:
+                docs.append(
+                    {
+                        "filename": "Restricted Document",
+                        "file_type": "LOCKED",
+                        "size_kb": 0,
+                        "access_role": doc_role,
+                        "access_level": ROLE_PROFILES[doc_role]["label"],
+                        "clearance": ROLE_PROFILES[doc_role]["clearance"],
+                        "status": "Restricted",
+                        "chunk_count": 0,
+                        "accessible": False,
+                    }
+                )
 
     accessible_count = sum(1 for d in docs if d["accessible"])
     return JSONResponse(
@@ -1063,6 +1121,7 @@ async def get_audit(request: Request) -> JSONResponse:
         limit = 100
     entries = AUDIT_STORE.get_events(
         viewer_role=active_role,
+        viewer_email=user["email"],
         limit=limit,
         event_type=event_type,
         status=status,

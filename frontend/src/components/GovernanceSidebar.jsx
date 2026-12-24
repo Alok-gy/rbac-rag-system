@@ -306,7 +306,7 @@ export default function GovernanceSidebar({
             No documents visible for this filter.
           </div>
         ) : (
-          visibleDocs.map((doc) => {
+          visibleDocs.map((doc, idx) => {
             const rStyle = getRoleStyle(doc.access_role)
             const locked = !doc.accessible
             const isBusy = busyDoc === doc.filename
@@ -314,7 +314,7 @@ export default function GovernanceSidebar({
 
             return (
               <div
-                key={doc.filename}
+                key={locked ? `locked-${doc.access_role}-${idx}` : doc.filename}
                 className={`rounded-xl border p-2.5 transition-all ${
                   locked
                     ? 'border-zinc-800/60 bg-zinc-950/60 opacity-65'

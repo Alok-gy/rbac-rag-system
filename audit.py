@@ -121,11 +121,12 @@ class AuditStore:
         self,
         *,
         viewer_role: str,
+        viewer_email: str | None = None,
         limit: int = 100,
         event_type: str | None = None,
         status: str | None = None,
     ) -> list[dict]:
-        """Return newest-first audit events scoped by viewer_role."""
+        """Return newest-first audit events scoped by viewer_role (and viewer_email for non-admins)."""
         bounded_limit = max(1, min(int(limit), 500))
         clauses: list[str] = []
         params: list = []
@@ -133,6 +134,9 @@ class AuditStore:
         if viewer_role.lower() != "admin":
             clauses.append("role = ?")
             params.append(viewer_role.lower())
+            if viewer_email:
+                clauses.append("user_email = ?")
+                params.append(viewer_email.strip().lower())
         if event_type:
             clauses.append("event_type = ?")
             params.append(event_type)

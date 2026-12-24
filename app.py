@@ -65,7 +65,7 @@ except Exception:
     # No secrets.toml locally — safe to ignore.
     pass
 
-_DEMO_MODE = os.getenv("DEMO_MODE", "true").strip().lower() == "true"
+_DEMO_MODE = os.getenv("DEMO_MODE", "false").strip().lower() == "true"
 _AUTH_STORE = AuthStore(db_path=AUTH_DB_PATH)
 _AUDIT_STORE = AuditStore(db_path=AUDIT_DB_PATH)
 if _DEMO_MODE:
@@ -167,8 +167,9 @@ def _load_retriever_status(role_key: str) -> tuple[RBACRetriever | None, int, in
             total = retriever.collection.count()
         permitted = retriever.count_permitted_chunks(role_key)
         return retriever, total, permitted, None
-    except Exception as exc:
-        return None, 0, 0, f"Index unavailable: {exc}"
+    except Exception:
+        logger.exception("ChromaDB index unavailable")
+        return None, 0, 0, "Index is temporarily unavailable. Check server logs."
 
 
 def _render_status_badges(msg: dict) -> None:
