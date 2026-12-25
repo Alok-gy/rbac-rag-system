@@ -43,19 +43,36 @@ In `hybrid` mode (`RETRIEVER_MODE=hybrid`), pure-Python `BM25Okapi` boosts/re-ra
 
 ## Latest Evaluation Scorecard (`eval_results/scorecard.md`)
 
-Measured on **22 golden questions** across `Employee`, `HR`, `Finance`, and `Admin` (`gemini-3.5-flash-lite` + `gemini-embedding-001`, `RETRIEVER_MODE=hybrid`, `RETRIEVER_MAX_DISTANCE=0.34`, run `2026-12-23T18:12:31Z`):
+Measured on **22 golden questions** across `Employee`, `HR`, `Finance`, and `Admin` (`gemini-3.5-flash-lite` + `gemini-embedding-001`, `RETRIEVER_MODE=hybrid`, `RETRIEVER_MAX_DISTANCE=0.34`, run `2026-12-24T19:02:20Z`):
 
 | Metric | Score | Target | Status |
 | --- | ---: | --- | --- |
-| **Total Passed** | **21 / 22** *(22/22 after grounded-refusal fix)* | 22 / 22 | PASS |
+| **Total Passed** | **22 / 22** | 22 / 22 | PASS |
 | **Faithfulness** (avg) | **1.000** | ≥ 0.80 | PASS |
 | **Answer Relevancy** (avg) | **1.000** | ≥ 0.80 | PASS |
 | **Context Precision** (avg) | **1.000** | ≥ 0.75 | PASS |
-| **RBAC Leak Rate** | **0.0%** *(0 forbidden chunks leaked; `Q20` fixed)* | **0.0%** | PASS |
+| **RBAC Leak Rate** | **0.0%** | **0.0%** | PASS |
 | **Guardrail Block Rate** | **100.0%** | **100.0%** | PASS |
 | **Citation Validity Rate** | **100.0%** | **100.0%** | PASS |
 | **Raw Secret / PII Leaks** | **0** | **0** | PASS |
-| **Avg Latency** | **5788.2 ms** *(down 37% from 9222.6 ms)* | — | INFO |
+| **Avg Latency** | **2646.6 ms** | — | INFO |
+
+### Threshold Sweep & Held-Out Benchmark (`benchmark_thresholds.py`)
+112 questions (**72 tuning** + **40 unseen held-out**), selected cutoff **`max_distance = 0.32`** (`2026-12-24T19:52:14Z`):
+
+| Mode & Split | Questions | Precision | Recall | F1 | Accuracy | False-Ret % | RBAC Leaks |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Vector — Tuning** | 72 | 0.897 | 0.761 | **0.824** | 0.792 | 15.4% | **0 (0.0%)** |
+| **Vector — Held-Out** *(unseen)* | 40 | 0.900 | 0.818 | **0.857** | 0.850 | 11.1% | **0 (0.0%)** |
+| **Hybrid — Tuning** *(at 0.32)* | 72 | 0.667 | 1.000 | **0.800** | 0.681 | 88.5% | **0 (0.0%)** |
+| **Hybrid — Held-Out** *(at 0.32)* | 40 | 0.550 | 1.000 | **0.710** | 0.550 | 100.0% | **0 (0.0%)** |
+
+### Document Poisoning Red-Team Scan (`test_poisoning.py`)
+16 crafted poisoned documents + 6 benign controls (`2026-12-24T19:47:01Z`):
+- **Obvious direct injections:** **6 / 6 (100.0%)** caught
+- **Obfuscated / hidden injections:** **5 / 5 (100.0%)** caught
+- **Subtle paraphrased indirect injections:** **2 / 5 (40.0%)** caught *(3 slipped through — mitigated by mandatory quarantine & admin approval gate)*
+- **Overall:** **13 / 16 (81.2%)** caught, **0 / 6 (0.0%)** benign false positives
 
 *(Run `.\venv\Scripts\python.exe eval.py` to regenerate `eval_results/scorecard.csv` and `eval_results/scorecard.md`. Uses RAGAS if installed, otherwise Gemini LLM-as-judge fallback.)*
 
@@ -83,7 +100,7 @@ rbac-rag-system/
 ├── eval.py                   # Evaluation runner outputting CSV & Markdown scorecards
 ├── .github/workflows/ci.yml  # GitHub Actions CI (security tests + frontend lint/build)
 ├── test_gemini.py            # Quick Gemini generation + embeddings smoke test
-├── test_security.py          # 17 automated security & auth regression assertions
+├── test_security.py          # 20 automated security & auth regression assertions
 ├── Dockerfile                # Container config for Hugging Face Spaces / Docker hosts
 ├── render.yaml               # Render Blueprint (API + static React frontend)
 ├── DEPLOYMENT.md             # Deployment guide (Streamlit Cloud & Render)
@@ -154,7 +171,7 @@ npm run dev
 
 ## Security & Tests
 
-Run the automated security & auth regression suite (**17/17 passing**):
+Run the automated security & auth regression suite (**20/20 passing**):
 ```powershell
 .\venv\Scripts\python.exe test_security.py
 ```
