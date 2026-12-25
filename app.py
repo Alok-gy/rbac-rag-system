@@ -25,6 +25,7 @@ from dotenv import load_dotenv
 
 from audit import AUDIT_DB_PATH, AuditStore
 from auth import AUTH_DB_PATH, AuthStore
+from guardrails import redact_output
 from ingest import (
     CHROMA_DIR,
     COLLECTION_NAME,
@@ -35,7 +36,9 @@ from ingest import (
     ingest_directory,
     ingest_file,
     reindex_document,
+    save_approval_entry,
     save_uploaded_file_safely,
+    scan_file_for_injections,
     update_document_role,
     validate_upload_bytes,
 )
@@ -224,7 +227,7 @@ def _render_sources(msg: dict) -> None:
                 st.code(src["text"], language=None)
 
 
-def _serialize_chunks(chunks) -> list[dict]:
+def _serialize_chunks(chunks, redact_emails: bool = False) -> list[dict]:
     return [
         {
             "source_id": c.source_id,
@@ -232,7 +235,7 @@ def _serialize_chunks(chunks) -> list[dict]:
             "section": c.section,
             "access_level": c.access_level,
             "similarity": c.similarity,
-            "text": c.text,
+            "text": redact_output(c.text or "", redact_emails=redact_emails).sanitized_text,
         }
         for c in chunks
     ]
@@ -400,23 +403,61 @@ with st.sidebar:
                         access_role=upload_role.lower(),
                         data_dir=DATA_DIR,
                     )
-                    with st.spinner(f"Indexing {dest_path.name} as {upload_role}..."):
-                        n_chunks = ingest_file(
-                            file_path=dest_path,
-                            access_role=upload_role.lower(),
-                            chroma_dir=CHROMA_DIR,
-                            collection_name=COLLECTION_NAME,
+                    try:
+                        scan = scan_file_for_injections(dest_path)
+                    except Exception:
+                        logger.exception("Injection scan failed for uploaded file %s", dest_path.name)
+                        scan = {"is_suspicious": True, "risk_level": "medium", "findings": ["scan_parse_error"]}
+
+                    if (active_role != "admin") or scan["is_suspicious"]:
+                        save_approval_entry(
+                            dest_path.name,
+                            "pending",
+                            risk_level=scan["risk_level"],
+                            findings=scan["findings"],
+                            uploaded_by=_current_user["email"],
+                            data_dir=DATA_DIR,
                         )
-                    st.success(f"Indexed **{dest_path.name}** ({n_chunks} chunks) for **{upload_role}**.")
-                    _AUDIT_STORE.log_event(
-                        user_email=_current_user["email"],
-                        role=active_role,
-                        event_type="upload",
-                        status="SUCCESS",
-                        query=f"Uploaded {dest_path.name} (tag={upload_role}, {n_chunks} chunks)",
-                        retrieved_count=n_chunks,
-                    )
-                    st.rerun()
+                        _AUDIT_STORE.log_event(
+                            user_email=_current_user["email"],
+                            role=active_role,
+                            event_type="upload_quarantined",
+                            status="PENDING_APPROVAL",
+                            query=f"Quarantined {dest_path.name} (tag={upload_role}, risk={scan['risk_level']})",
+                            retrieved_count=0,
+                            triggered_rule=",".join(scan["findings"][:3]) if scan["findings"] else "non_admin_review",
+                        )
+                        st.warning(
+                            f"**{dest_path.name}** was quarantined for Admin approval "
+                            f"(risk: `{scan['risk_level']}`). It remains unsearchable until approved."
+                        )
+                    else:
+                        with st.spinner(f"Indexing {dest_path.name} as {upload_role}..."):
+                            n_chunks = ingest_file(
+                                file_path=dest_path,
+                                access_role=upload_role.lower(),
+                                chroma_dir=CHROMA_DIR,
+                                collection_name=COLLECTION_NAME,
+                            )
+                        save_approval_entry(
+                            dest_path.name,
+                            "approved",
+                            risk_level=scan["risk_level"],
+                            findings=scan["findings"],
+                            uploaded_by=_current_user["email"],
+                            reviewed_by=_current_user["email"],
+                            data_dir=DATA_DIR,
+                        )
+                        st.success(f"Indexed **{dest_path.name}** ({n_chunks} chunks) for **{upload_role}**.")
+                        _AUDIT_STORE.log_event(
+                            user_email=_current_user["email"],
+                            role=active_role,
+                            event_type="upload",
+                            status="SUCCESS",
+                            query=f"Uploaded {dest_path.name} (tag={upload_role}, {n_chunks} chunks)",
+                            retrieved_count=n_chunks,
+                        )
+                        st.rerun()
             except Exception:
                 logger.exception("Streamlit upload failed")
                 st.error("Upload failed due to an internal processing error. Check server logs.")
@@ -570,8 +611,8 @@ if user_query:
                         "role": resp.role,
                         "content": resp.answer,
                         "latency_ms": resp.latency_ms,
-                        "verified_sources": _serialize_chunks(resp.verified_sources),
-                        "retrieved_chunks": _serialize_chunks(resp.retrieved_chunks),
+                        "verified_sources": _serialize_chunks(resp.verified_sources, redact_emails=redact_emails),
+                        "retrieved_chunks": _serialize_chunks(resp.retrieved_chunks, redact_emails=redact_emails),
                         "citation_warning": resp.citation_warning,
                         "redactions": redactions,
                     }

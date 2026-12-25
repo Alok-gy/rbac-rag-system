@@ -624,20 +624,52 @@ def ingest_directory(
     if not files:
         raise FileNotFoundError(f"No supported documents ({', '.join(sorted(SUPPORTED_EXTENSIONS))}) in {data_dir}")
 
-    collection = get_chroma_collection(chroma_dir, collection_name, reset=reset)
     counts: dict[str, int] = {}
 
     print(f"Ingesting {len(files)} files from '{data_dir}' into '{chroma_dir}' (collection='{collection_name}')...")
     approval_manifest = load_approval_manifest(data_dir)
-    for path in files:
-        app_entry = approval_manifest.get(path.name, {})
-        if app_entry.get("status") in {"pending", "rejected"}:
-            print(f"  [SKIP   ] {path.name:<36} -> {app_entry['status']} (awaiting admin approval)")
-            continue
-        role = infer_access_role(path)
-        n_chunks = ingest_file(path, access_role=role, collection=collection, embed_fn=embed_fn)
-        counts[path.name] = n_chunks
-        print(f"  [{role.upper():<7}] {path.name:<36} -> {n_chunks} chunks")
+    embed = embed_fn or gemini_embed_texts
+
+    if reset:
+        # Build and embed every approved document BEFORE deleting the live collection,
+        # so a transient embedding error never leaves ChromaDB wiped/empty.
+        staged: list[tuple[Path, str, list[dict], list[str], list[list[float]]]] = []
+        for path in files:
+            app_entry = approval_manifest.get(path.name, {})
+            if app_entry.get("status") in {"pending", "rejected"}:
+                print(f"  [SKIP   ] {path.name:<36} -> {app_entry['status']} (awaiting admin approval)")
+                continue
+            role = infer_access_role(path)
+            records = build_chunks_for_file(path, access_role=role)
+            if not records:
+                counts[path.name] = 0
+                print(f"  [{role.upper():<7}] {path.name:<36} -> 0 chunks")
+                continue
+            texts = [r["text"] for r in records]
+            embeddings = embed(texts, "RETRIEVAL_DOCUMENT")
+            staged.append((path, role, records, texts, embeddings))
+
+        collection = get_chroma_collection(chroma_dir, collection_name, reset=True)
+        for path, role, records, texts, embeddings in staged:
+            collection.upsert(
+                ids=[r["id"] for r in records],
+                documents=texts,
+                metadatas=[r["metadata"] for r in records],
+                embeddings=embeddings,
+            )
+            counts[path.name] = len(records)
+            print(f"  [{role.upper():<7}] {path.name:<36} -> {len(records)} chunks")
+    else:
+        collection = get_chroma_collection(chroma_dir, collection_name, reset=False)
+        for path in files:
+            app_entry = approval_manifest.get(path.name, {})
+            if app_entry.get("status") in {"pending", "rejected"}:
+                print(f"  [SKIP   ] {path.name:<36} -> {app_entry['status']} (awaiting admin approval)")
+                continue
+            role = infer_access_role(path)
+            n_chunks = ingest_file(path, access_role=role, collection=collection, embed_fn=embed_fn)
+            counts[path.name] = n_chunks
+            print(f"  [{role.upper():<7}] {path.name:<36} -> {n_chunks} chunks")
 
     total = sum(counts.values())
     print(f"\nDone! Indexed {total} total chunks (collection count: {collection.count()}).")

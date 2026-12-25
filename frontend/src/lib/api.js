@@ -37,7 +37,10 @@ async function parseJsonOrThrow(res) {
 }
 
 export async function fetchHealth() {
-  const res = await fetch(`${API_BASE}/health`)
+  const res = await fetch(`${API_BASE}/health`, {
+    credentials: 'include',
+    headers: authHeaders(),
+  })
   return parseJsonOrThrow(res)
 }
 

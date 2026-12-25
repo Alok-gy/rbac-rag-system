@@ -176,7 +176,7 @@ def rewrite_query_for_retrieval(query: str, model: str | None = None) -> str:
         return cleaned
 
     chosen_model = (model or os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL)).strip()
-    safe_query = cleaned.replace("</query>", "[/query]")
+    safe_query = re.sub(r"</\s*query\s*>", "[/query]", cleaned, flags=re.IGNORECASE)
     try:
         client = _get_gemini_client(api_key)
         resp = client.models.generate_content(

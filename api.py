@@ -49,6 +49,7 @@ from ingest import (
     ingest_directory,
     ingest_file,
     reindex_document,
+    remove_rbac_manifest_entry,
     save_approval_entry,
     save_uploaded_file_safely,
     scan_file_for_injections,
@@ -800,6 +801,13 @@ async def upload_document(request: Request) -> JSONResponse:
         )
     except Exception:
         logger.exception("Ingestion failed for uploaded file %s", final_name)
+        # Clean up the saved file & RBAC manifest entry so failed uploads never linger as approved 0-chunk docs.
+        try:
+            if dest.exists():
+                dest.unlink()
+            remove_rbac_manifest_entry(final_name, data_dir=DATA_DIR)
+        except Exception:
+            logger.exception("Failed cleaning up orphaned upload %s", final_name)
         return JSONResponse({"error": "Document ingestion failed due to an internal error."}, status_code=500)
 
     _record_audit_entry({

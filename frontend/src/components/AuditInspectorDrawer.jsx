@@ -226,9 +226,9 @@ export default function AuditInspectorDrawer({
                   <div className="flex items-center justify-between">
                     <span
                       className={`font-semibold ${
-                        ev.status === 'ALLOWED'
+                        ev.status === 'ALLOWED' || ev.status === 'SUCCESS'
                           ? 'text-emerald-400'
-                          : ev.status === 'GUARDRAIL BLOCKED'
+                          : ev.status === 'GUARDRAIL BLOCKED' || ev.status === 'DENIED' || ev.status === 'ERROR'
                             ? 'text-rose-400'
                             : 'text-amber-400'
                       }`}

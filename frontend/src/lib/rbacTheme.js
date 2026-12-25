@@ -54,6 +54,21 @@ export const STATUS_STYLES = {
     card: 'border-indigo-500/30 bg-indigo-950/20',
     dot: 'bg-indigo-400',
   },
+  SUCCESS: {
+    badge: 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30',
+    card: 'border-zinc-800 bg-[#141417]',
+    dot: 'bg-emerald-400',
+  },
+  DENIED: {
+    badge: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
+    card: 'border-rose-500/35 bg-rose-950/20',
+    dot: 'bg-rose-400',
+  },
+  PENDING_APPROVAL: {
+    badge: 'bg-amber-500/10 text-amber-300 border-amber-500/30',
+    card: 'border-amber-500/35 bg-amber-950/15',
+    dot: 'bg-amber-400',
+  },
   ERROR: {
     badge: 'bg-rose-500/10 text-rose-300 border-rose-500/30',
     card: 'border-rose-500/35 bg-rose-950/20',

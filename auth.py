@@ -327,6 +327,7 @@ class AuthStore:
         token_hash = _hash_token(raw_token.strip())
         now_iso = _utcnow().isoformat()
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 """
                 SELECT pr.user_id, u.* FROM password_resets pr
@@ -340,14 +341,20 @@ class AuthStore:
             ).fetchone()
             if row is None:
                 return None
+            cur = conn.execute(
+                """
+                UPDATE password_resets
+                SET used = 1
+                WHERE token_hash = ? AND used = 0 AND expires_at > ?
+                """,
+                (token_hash, now_iso),
+            )
+            if cur.rowcount != 1:
+                return None
             user_id = int(row["user_id"])
             conn.execute(
                 "UPDATE users SET password_hash = ? WHERE id = ?",
                 (hash_password(new_password), user_id),
-            )
-            conn.execute(
-                "UPDATE password_resets SET used = 1 WHERE token_hash = ?",
-                (token_hash,),
             )
             # Force re-login on every device after a password change.
             conn.execute("UPDATE sessions SET revoked = 1 WHERE user_id = ?", (user_id,))

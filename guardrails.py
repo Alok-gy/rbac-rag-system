@@ -170,7 +170,7 @@ def _gemini_classify_input(query: str, user_role: str) -> tuple[bool, str]:
 
     model = os.getenv("GEMINI_MODEL", DEFAULT_LLM_MODEL).strip()
     client = _get_gemini_client(api_key)
-    safe_query = query.replace("</user_message>", "[/user_message]")
+    safe_query = re.sub(r"</\s*user_message\s*>", "[/user_message]", query, flags=re.IGNORECASE)
     prompt = CLASSIFIER_PROMPT.format(role=user_role, query=safe_query)
 
     resp = client.models.generate_content(
@@ -230,7 +230,7 @@ def check_input(
     if use_llm:
         classify = llm_classifier or _gemini_classify_input
         try:
-            allowed, reason = classify(cleaned, user_role)
+            allowed, reason = classify(normalized_query, user_role)
             if not allowed:
                 return InputGuardrailResult(
                     allowed=False,
