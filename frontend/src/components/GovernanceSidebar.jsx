@@ -60,7 +60,16 @@ export default function GovernanceSidebar({
 
   const isAdmin = activeRole === 'admin'
   const docs = documentsData?.documents || []
-  const visibleDocs = hideRestricted ? docs.filter((d) => d.accessible) : docs
+  const accessibleDocs = docs.filter((d) => d.accessible)
+  const maskedRestrictedDocs = docs.filter((d) => !d.accessible && d.filename === 'Restricted Document')
+  const visibleDocs = hideRestricted
+    ? accessibleDocs
+    : docs.filter((d) => d.accessible || d.filename !== 'Restricted Document')
+  const restrictedByTier = maskedRestrictedDocs.reduce((acc, doc) => {
+    const tier = doc.access_level || doc.access_role || 'Restricted'
+    acc[tier] = (acc[tier] || 0) + 1
+    return acc
+  }, {})
   const permittedUploadOptions = isAdmin
     ? ACCESS_OPTIONS
     : ACCESS_OPTIONS.filter((opt) => opt.key === 'employee' || opt.key === activeRole)
@@ -301,12 +310,13 @@ export default function GovernanceSidebar({
               className="skeleton-shimmer h-16 rounded-xl border border-zinc-800"
             />
           ))
-        ) : visibleDocs.length === 0 ? (
+        ) : visibleDocs.length === 0 && (hideRestricted || maskedRestrictedDocs.length === 0) ? (
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/40 p-4 text-center text-xs text-zinc-500">
             No documents visible for this filter.
           </div>
         ) : (
-          visibleDocs.map((doc, idx) => {
+          <>
+          {visibleDocs.map((doc, idx) => {
             const rStyle = getRoleStyle(doc.access_role)
             const locked = !doc.accessible
             const isBusy = busyDoc === doc.filename
@@ -411,7 +421,31 @@ export default function GovernanceSidebar({
                 )}
               </div>
             )
-          })
+          })}
+          {!hideRestricted && maskedRestrictedDocs.length > 0 && (
+            <div className="rounded-xl border border-zinc-800/70 bg-zinc-950/60 p-3">
+              <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
+                <Lock className="h-3.5 w-3.5 shrink-0 text-rose-400" />
+                <span>
+                  {maskedRestrictedDocs.length} restricted document{maskedRestrictedDocs.length === 1 ? '' : 's'} hidden
+                </span>
+              </div>
+              <p className="mt-1 text-[10px] leading-relaxed text-zinc-500">
+                These files require higher clearance than {activeRole.toUpperCase()}. Titles and metadata are withheld.
+              </p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {Object.entries(restrictedByTier).map(([tier, count]) => (
+                  <span
+                    key={tier}
+                    className="rounded border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-[10px] font-medium text-rose-300"
+                  >
+                    {tier}: {count}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
+          </>
         )}
       </div>
     </aside>

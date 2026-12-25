@@ -40,6 +40,25 @@ export default function App() {
 
   const activeRole = user?.role || 'employee'
 
+  const checkBackend = useCallback(async () => {
+    try {
+      const h = await fetchHealth()
+      setHealth(h)
+      setBackendError(null)
+      try {
+        const me = await fetchMe()
+        setUser(me.user)
+      } catch {
+        setStoredToken('')
+        setUser(null)
+      }
+    } catch {
+      setBackendError('Unable to reach the server right now. It may be starting up—please retry.')
+    } finally {
+      setAuthChecking(false)
+    }
+  }, [])
+
   // Check health and existing server-side session on mount.
   useEffect(() => {
     let active = true
@@ -59,9 +78,9 @@ export default function App() {
             setUser(null)
           }
         }
-      } catch (err) {
+      } catch {
         if (!active) return
-        setBackendError(err.message || 'Unable to connect to backend API (port 8000).')
+        setBackendError('Unable to reach the server right now. It may be starting up—please retry.')
       } finally {
         if (active) setAuthChecking(false)
       }
@@ -212,8 +231,15 @@ export default function App() {
     return (
       <>
         {backendError && (
-          <div className="border-b border-rose-500/30 bg-rose-950/40 px-4 py-1.5 text-center text-xs text-rose-200">
-            Backend API unreachable: {backendError}
+          <div className="flex items-center justify-center gap-3 border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-xs text-rose-200">
+            <span>{backendError}</span>
+            <button
+              type="button"
+              onClick={checkBackend}
+              className="rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 transition-colors hover:bg-rose-500/30"
+            >
+              Retry
+            </button>
           </div>
         )}
         <LoginScreen
@@ -244,8 +270,15 @@ export default function App() {
       />
 
       {backendError && (
-        <div className="border-b border-rose-500/30 bg-rose-950/40 px-4 py-1.5 text-center text-xs text-rose-200">
-          Backend API unreachable: {backendError}
+        <div className="flex items-center justify-center gap-3 border-b border-rose-500/30 bg-rose-950/40 px-4 py-2 text-xs text-rose-200">
+          <span>{backendError}</span>
+          <button
+            type="button"
+            onClick={refreshMetadata}
+            className="rounded border border-rose-400/40 bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 transition-colors hover:bg-rose-500/30"
+          >
+            Retry
+          </button>
         </div>
       )}
 

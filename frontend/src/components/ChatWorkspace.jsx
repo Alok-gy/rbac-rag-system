@@ -11,6 +11,8 @@ import {
   Trash2,
   Eye,
   KeyRound,
+  Copy,
+  Check,
 } from 'lucide-react'
 import { useState, useRef, useEffect } from 'react'
 import ReactMarkdown from 'react-markdown'
@@ -66,6 +68,7 @@ function LoadingSkeleton() {
 function AssistantMessage({ msg, onSelectMessage, onCitationClick, isSelected }) {
   const [showChunks, setShowChunks] = useState(false)
   const [activeSourceId, setActiveSourceId] = useState(null)
+  const [copied, setCopied] = useState(false)
   const st = getStatusStyle(msg.status)
   const roleStyle = getRoleStyle(msg.role)
   const sources = msg.verified_sources?.length ? msg.verified_sources : msg.retrieved_chunks || []
@@ -73,6 +76,17 @@ function AssistantMessage({ msg, onSelectMessage, onCitationClick, isSelected })
 
   const isGuardrail = msg.status === 'GUARDRAIL BLOCKED'
   const isNoData = msg.status === 'NO PERMITTED DATA'
+
+  async function handleCopy(e) {
+    e.stopPropagation()
+    try {
+      await navigator.clipboard.writeText(msg.answer || '')
+      setCopied(true)
+      setTimeout(() => setCopied(false), 1800)
+    } catch {
+      // ignore clipboard failures
+    }
+  }
 
   return (
     <div className="flex items-start gap-3">
@@ -124,6 +138,23 @@ function AssistantMessage({ msg, onSelectMessage, onCitationClick, isSelected })
               {msg.audit.total_latency_ms.toFixed(0)} ms
             </span>
           )}
+          <div className="ml-auto flex items-center gap-1.5">
+            {msg.timestamp && (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={handleCopy}
+              title="Copy answer"
+              aria-label="Copy answer"
+              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-400 transition-colors hover:border-zinc-700 hover:text-zinc-200"
+            >
+              {copied ? <Check className="h-2.5 w-2.5 text-emerald-400" /> : <Copy className="h-2.5 w-2.5" />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+          </div>
         </div>
 
         {/* Special RBAC / Guardrail Header Callout */}
@@ -436,12 +467,23 @@ export default function ChatWorkspace({
             }}
             className="flex items-center gap-2 rounded-2xl border border-zinc-800 bg-[#18181B] px-3 py-2 focus-within:border-indigo-500/60 focus-within:ring-1 focus-within:ring-indigo-500/30"
           >
-            <input
-              type="text"
+            <textarea
+              rows={1}
               value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder={`Ask as ${activeRole.toUpperCase()} — e.g., "What is the PTO rollover policy?"`}
-              className="flex-1 bg-transparent text-sm text-zinc-100 placeholder-zinc-500 outline-none"
+              onChange={(e) => {
+                setInput(e.target.value)
+                e.target.style.height = 'auto'
+                e.target.style.height = `${Math.min(e.target.scrollHeight, 140)}px`
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault()
+                  submitQuery()
+                  e.target.style.height = 'auto'
+                }
+              }}
+              placeholder={`Ask as ${activeRole.toUpperCase()} — Shift+Enter for new line`}
+              className="max-h-36 flex-1 resize-none bg-transparent py-1 text-sm leading-relaxed text-zinc-100 placeholder-zinc-500 outline-none"
             />
             <button
               type="submit"

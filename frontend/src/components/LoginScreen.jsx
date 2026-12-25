@@ -21,29 +21,6 @@ import {
 } from '../lib/api'
 import { getRoleStyle } from '../lib/rbacTheme'
 
-function GoogleIcon() {
-  return (
-    <svg viewBox="0 0 24 24" className="h-4 w-4 shrink-0" aria-hidden="true">
-      <path
-        fill="#EA4335"
-        d="M12 10.2v3.9h5.5c-.2 1.2-1.4 3.6-5.5 3.6-3.3 0-6-2.7-6-6.1s2.7-6.1 6-6.1c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3 14.6 2 12 2 6.5 2 2 6.5 2 12s4.5 10 10 10c5.8 0 9.6-4.1 9.6-9.8 0-.7-.1-1.2-.2-1.7H12z"
-      />
-      <path
-        fill="#34A853"
-        d="M3.2 7.3l3.2 2.4C7.3 7.4 9.5 5.9 12 5.9c1.9 0 3.1.8 3.8 1.5l2.6-2.5C16.7 3 14.6 2 12 2 8.1 2 4.8 4.2 3.2 7.3z"
-      />
-      <path
-        fill="#FBBC05"
-        d="M12 22c2.5 0 4.6-.8 6.2-2.3l-2.9-2.4c-.8.6-1.9 1-3.3 1-2.5 0-4.6-1.7-5.4-4l-3.3 2.5C4.9 19.9 8.2 22 12 22z"
-      />
-      <path
-        fill="#4285F4"
-        d="M21.6 12.2c0-.7-.1-1.2-.2-1.7H12v3.9h5.5c-.3 1.4-1.1 2.5-2.2 3.3l2.9 2.4c1.7-1.6 3.4-4.1 3.4-7.9z"
-      />
-    </svg>
-  )
-}
-
 export default function LoginScreen({ onAuthenticated, demoMode, googleClientId = '' }) {
   const [mode, setMode] = useState('login') // 'login' | 'register' | 'forgot' | 'reset'
   const [email, setEmail] = useState('')
@@ -55,7 +32,6 @@ export default function LoginScreen({ onAuthenticated, demoMode, googleClientId 
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
-  const [googleHint, setGoogleHint] = useState(false)
   const [demoAccounts, setDemoAccounts] = useState([])
   const googleBtnRef = useRef(null)
 
@@ -130,7 +106,6 @@ export default function LoginScreen({ onAuthenticated, demoMode, googleClientId 
     setMode(nextMode)
     setError('')
     setNotice('')
-    setGoogleHint(false)
   }
 
   async function handleSubmit(e) {
@@ -403,8 +378,8 @@ export default function LoginScreen({ onAuthenticated, demoMode, googleClientId 
             )}
           </button>
 
-          {/* Google Sign-In / Sign-Up Option */}
-          {showAuthTabs && (
+          {/* Google Sign-In / Sign-Up Option (only rendered when configured) */}
+          {showAuthTabs && googleClientId && (
             <div className="pt-1">
               <div className="relative my-3 flex items-center justify-center">
                 <div className="h-px w-full bg-zinc-800" />
@@ -412,28 +387,7 @@ export default function LoginScreen({ onAuthenticated, demoMode, googleClientId 
                   or
                 </span>
               </div>
-
-              {googleClientId ? (
-                <div ref={googleBtnRef} className="flex justify-center" />
-              ) : (
-                <>
-                  <button
-                    type="button"
-                    onClick={() => setGoogleHint((v) => !v)}
-                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-zinc-700 bg-[#18181B] py-2 text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 hover:bg-zinc-800"
-                  >
-                    <GoogleIcon />
-                    {mode === 'register' ? 'Sign up with Google' : 'Continue with Google'}
-                  </button>
-                  {googleHint && (
-                    <div className="mt-2 rounded-lg border border-indigo-500/25 bg-indigo-500/10 px-3 py-2 text-[10px] leading-relaxed text-indigo-200">
-                      To activate real Google OAuth, create an OAuth 2.0 Web Client ID in Google Cloud Console and set{' '}
-                      <code>GOOGLE_CLIENT_ID</code> in <code>.env</code>, then restart <code>api.py</code>.
-                      New Google accounts automatically start as <strong>Employee</strong>.
-                    </div>
-                  )}
-                </>
-              )}
+              <div ref={googleBtnRef} className="flex justify-center" />
             </div>
           )}
         </form>
